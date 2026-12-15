@@ -1,0 +1,1596 @@
+# =============================================================================
+# DRG wound-memory multiome (v3 = v2 + section 12 GO enrichment + section 13 HOMER)
+# snATAC QC -> per-cell-type peaks (MACS3) -> differential accessibility with a
+# null -> motifs -> PEP differential peaks and coverage plots (open peaks in red)
+#
+# Changes from v1: see the notes at the end of each section marked [fix].
+# Run top to bottom. Slow steps are checkpointed (they load a saved file if it exists).
+# `drg` is the neuron object; `combined` holds all nuclei.
+# =============================================================================
+
+# ---- 0. Packages (install once, then leave commented out) --------------------
+# if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+# BiocManager::install(c("GenomicRanges", "GenomeInfoDb", "IRanges", "Rsamtools", "S4Vectors",
+#                        "EnsDb.Mmusculus.v79", "biovizBase", "BSgenome.Mmusculus.UCSC.mm10",
+#                        "JASPAR2022", "TFBSTools", "motifmatchr", "chromVAR", "SummarizedExperiment"))
+# install.packages(c("Seurat", "Signac", "ggrepel", "R.utils", "data.table", "patchwork", "ggseqlogo"))
+# install.packages("presto", repos = c("https://immunogenomics.r-universe.dev", "https://cloud.r-project.org"))
+BiocManager::install(c("EnrichedHeatmap", "ComplexHeatmap", "rtracklayer"))
+suppressPackageStartupMessages({
+  library(Seurat); library(Signac); library(Matrix)
+  library(GenomicRanges); library(GenomeInfoDb)
+  library(EnsDb.Mmusculus.v79); library(biovizBase)
+  library(BSgenome.Mmusculus.UCSC.mm10)
+  library(JASPAR2022); library(TFBSTools); library(motifmatchr)
+  library(ggplot2); library(patchwork); library(ggrepel)
+})
+# ---- 1. Settings: every cutoff lives here ------------------------------------
+cfg <- list(
+  dir        = "C:/Users/Charles Xu/Documents/DRG multiome",
+  rna_rds    = "DRG wound memory RNA.rds",
+  frag_files = c(cx1_uwd = "cx1_uwd.tsv.gz",  cx2_5dpw = "cx2_5dpw.tsv.gz",
+                 cx3_60dps = "cx3_60dps.tsv.gz", cx4_60dpw = "cx4_60dpw.tsv.gz"),
+  peak_beds  = c("cx1_uwd_atac_peaks.bed", "cx2_5dpw_atac_peaks.bed",
+                 "cx3_60dps_atac_peaks.bed", "cx4_60dpw_atac_peaks.bed"),
+  macs_dir   = "macs3_out",
+  qc = list(min_frag = 1000, max_ncount = 30000, min_tss = 1, max_blacklist = 0.25, max_nuc = 2),
+  keep_types = c("Injured/regenerating neurons (Atf3+)", "NP1 non-peptidergic nociceptors",
+                 "NP3 itch neurons (Sst+)", "Peptidergic nociceptors (PEP)", "C-LTMR",
+                 "Abeta-like (Asic3+)", "Abeta-LTMR-like (Pou6f2+)",
+                 "NF neurons (Abeta/proprioceptor-like)", "TRPM8 cold-sensing neurons"),
+  pep_types  = c("Peptidergic nociceptors (PEP)", "NF neurons (Abeta/proprioceptor-like)"),  # the "PEP" subset; use PEP only if you prefer
+  comparisons = list(`5 dpw`  = c("5d post-wound",  "unwounded"),      # c(group, control)
+                     `60 dpw` = c("60d post-wound", "60d control")),
+  min.pct    = 0.01,
+  peak       = list(p = 0.05, lfc = 0.25, min_total = 10, min_pct = 0.01),   # what counts as open/closed
+  motif      = list(padj = 0.1, fold = 1.0, min_set = 30),
+  min_nuclei = 150,
+  seed       = 1,
+  out_root   = "DA_results"
+)
+setwd(cfg$dir)
+dir.create(cfg$out_root, showWarnings = FALSE, recursive = TRUE)
+run_split <- FALSE        # SplitFragments is slow and appends to files: set TRUE only when you need to redo it
+
+# =============================================================================
+# 2. Build the snATAC object on the RNA-called nuclei
+# =============================================================================
+seurat_obj  <- readRDS(cfg$rna_rds)
+rna_sample  <- sub("^[ACGT]{16}-1-", "", colnames(seurat_obj))
+rna_barcode <- sub("^([ACGT]{16}-1)-.*$", "\\1", colnames(seurat_obj))
+table(rna_sample)
+
+get_barcodes <- function(sample_value) {
+  bc <- rna_barcode[rna_sample == sample_value]
+  if (length(bc) == 0) stop("No RNA cells for '", sample_value, "'. Available: ", paste(unique(rna_sample), collapse = ", "))
+  bc
+}
+
+read_bed3 <- function(path) {
+  d <- read.table(path)[, 1:3]; colnames(d) <- c("chr", "start", "end"); makeGRangesFromDataFrame(d)
+}
+union_peaks <- reduce(unlist(GRangesList(lapply(cfg$peak_beds, read_bed3))))
+wd <- width(union_peaks); union_peaks <- union_peaks[wd > 20 & wd < 10000]
+
+annotation <- GetGRangesFromEnsDb(ensdb = EnsDb.Mmusculus.v79)
+seqlevelsStyle(annotation) <- "UCSC"; genome(annotation) <- "mm10"
+annotation$gene_name <- toupper(annotation$gene_name)          # matches the uppercase SCT gene names
+
+make_obj <- function(frag_path, sample_name, peaks, annotation, barcodes) {
+  cf <- CountFragments(frag_path); rownames(cf) <- cf$CB
+  cells <- intersect(barcodes, cf$CB); message(sample_name, ": ", length(cells), " cells")
+  frags  <- CreateFragmentObject(path = frag_path, cells = cells)
+  counts <- FeatureMatrix(fragments = frags, features = peaks, cells = cells)
+  obj <- CreateSeuratObject(CreateChromatinAssay(counts, fragments = frags, annotation = annotation),
+                            assay = "ATAC", meta.data = cf[colnames(counts), ])
+  obj$dataset <- sample_name; obj
+}
+
+stage_a <- "DRG wound memory multi_raw.rds"
+if (file.exists(stage_a)) {
+  combined <- readRDS(stage_a)
+} else {
+  obj_list <- lapply(names(cfg$frag_files), function(n)
+    make_obj(cfg$frag_files[[n]], n, union_peaks, annotation, get_barcodes(n)))
+  combined <- merge(obj_list[[1]], obj_list[-1], add.cell.ids = names(cfg$frag_files))
+  DefaultAssay(combined) <- "ATAC"
+  combined <- NucleosomeSignal(combined); combined <- TSSEnrichment(combined)
+  combined <- FRiP(combined, assay = "ATAC", total.fragments = "frequency_count")
+  combined$pct_reads_in_peaks <- combined$FRiP * 100
+  combined$blacklist_ratio <- FractionCountsInRegion(combined, assay = "ATAC", regions = blacklist_mm10)
+  seurat_obj$key <- paste0(rna_sample, "_", rna_barcode)
+  idx <- match(colnames(combined), seurat_obj$key); stopifnot(mean(!is.na(idx)) > 0.95)
+  combined$cell_type <- unname(seurat_obj$cell_type[idx])
+  combined$condition <- unname(seurat_obj$condition[idx])
+  saveRDS(combined, stage_a)
+}
+
+# =============================================================================
+# 3. QC filter, ATAC embedding, SCT expression, GC content
+# =============================================================================
+stage_b <- "DRG wound memory multi_qc.rds"
+if (file.exists(stage_b)) {
+  combined <- readRDS(stage_b)
+} else {
+  DefaultAssay(combined) <- "ATAC"
+  combined <- subset(combined, subset = frequency_count > cfg$qc$min_frag & nCount_ATAC < cfg$qc$max_ncount &
+                       TSS.enrichment > cfg$qc$min_tss & blacklist_ratio < cfg$qc$max_blacklist &
+                       nucleosome_signal < cfg$qc$max_nuc)
+  combined <- RunTFIDF(combined); combined <- FindTopFeatures(combined, min.cutoff = "q0"); combined <- RunSVD(combined)
+  combined <- RunUMAP(combined, reduction = "lsi", dims = 2:30, reduction.name = "umap.atac")
+  combined <- FindNeighbors(combined, reduction = "lsi", dims = 2:30)
+  combined <- FindClusters(combined, algorithm = 3, resolution = 0.8)
+  
+  sct_data <- GetAssayData(seurat_obj, assay = "SCT", layer = "data")
+  colnames(sct_data) <- paste0(rna_sample, "_", rna_barcode)
+  stopifnot(all(colnames(combined) %in% colnames(sct_data)))
+  combined[["SCT"]] <- CreateAssayObject(data = sct_data[, colnames(combined)])
+  combined <- RegionStats(combined, assay = "ATAC", genome = BSgenome.Mmusculus.UCSC.mm10)
+  saveRDS(combined, stage_b)
+}
+# DepthCor(combined); DimPlot(combined, reduction = "umap.atac", group.by = "cell_type", label = TRUE, repel = TRUE) + NoLegend()
+
+# =============================================================================
+# 4. Per-cell-type peak calling (MACS3 runs in WSL; R prepares and imports)
+# =============================================================================
+combined$peak_group <- gsub("^_|_$", "", gsub("[^A-Za-z0-9]+", "_", combined$cell_type))
+if (run_split) {
+  tab <- table(combined$peak_group)
+  macs_in <- subset(combined, peak_group %in% names(tab)[tab >= 100]); DefaultAssay(macs_in) <- "ATAC"
+  unlink("fragments_by_group", recursive = TRUE); dir.create("fragments_by_group")
+  SplitFragments(macs_in, assay = "ATAC", group.by = "peak_group", outdir = "fragments_by_group/")
+}
+# MACS3 in WSL (conda activate macs3), from the folder with the .bed files:
+#   mkdir -p ~/macs3_out
+#   for f in *.bed; do name=$(basename "$f" .bed); cut -f1-3 "$f" > "${name}.fragments3.bed"
+#     macs3 callpeak -t "${name}.fragments3.bed" -f BEDPE -g mm -n "$name" --outdir ~/macs3_out \
+#       --nomodel --keep-dup all -q 0.01 --call-summits; rm "${name}.fragments3.bed"; done
+#   cp -r ~/macs3_out "/mnt/c/Users/Charles Xu/Documents/DRG multiome/"
+
+if (file.exists("new_peaks_501bp.rds")) {
+  new_peaks <- readRDS("new_peaks_501bp.rds")
+} else {
+  np_files <- list.files(cfg$macs_dir, pattern = "_peaks.narrowPeak$", full.names = TRUE)
+  names(np_files) <- sub("_peaks.narrowPeak$", "", basename(np_files))
+  read_np_summit <- function(f, grp) {
+    d <- read.table(f); gr <- GRanges(d$V1, IRanges(d$V2 + d$V10 + 1, width = 1)); gr$score <- d$V9; gr$group <- grp; gr
+  }
+  summits <- unlist(GRangesList(lapply(names(np_files), function(n) read_np_summit(np_files[[n]], n))))
+  summits <- keepStandardChromosomes(summits, pruning.mode = "coarse")
+  summits$score <- ave(summits$score, summits$group, FUN = function(x) x / sum(x) * 1e6)
+  new_peaks <- resize(summits, width = 501, fix = "center")
+  new_peaks <- subsetByOverlaps(new_peaks, blacklist_mm10, invert = TRUE)
+  new_peaks <- new_peaks[order(new_peaks$score, decreasing = TRUE)]
+  repeat {
+    ov <- findOverlaps(new_peaks, ignore.strand = TRUE, drop.self = TRUE)
+    ov <- ov[queryHits(ov) < subjectHits(ov)]
+    if (length(ov) == 0) break
+    new_peaks <- new_peaks[-unique(subjectHits(ov))]
+  }
+  saveRDS(new_peaks, "new_peaks_501bp.rds")
+}
+length(new_peaks); table(width(new_peaks))
+# optional: add well-detected old peaks back with add_back_old_peaks.R, then use final_peaks_501bp.rds here
+
+# =============================================================================
+# 5. Neuron object (drg) with the new "peaks" assay, motifs and a depth-normalized copy
+# =============================================================================
+pfm <- getMatrixSet(JASPAR2022, opts = list(collection = "CORE", tax_group = "vertebrates", all_versions = FALSE))
+
+ensure_ln <- function(obj) {
+  if (!"peaks_ln" %in% Assays(obj) || !identical(rownames(obj[["peaks_ln"]]), rownames(obj[["peaks"]]))) {
+    obj[["peaks_ln"]] <- CreateAssayObject(counts = GetAssayData(obj, assay = "peaks", layer = "counts"))
+    obj <- NormalizeData(obj, assay = "peaks_ln", normalization.method = "LogNormalize", scale.factor = 1e4)
+  }
+  obj
+}
+
+drg_file <- file.path(cfg$out_root, "drg_with_peaks.rds")
+if (file.exists(drg_file)) {
+  drg <- readRDS(drg_file)
+} else {
+  stopifnot(length(setdiff(cfg$keep_types, unique(combined$cell_type))) == 0)
+  drg <- subset(combined, subset = cell_type %in% cfg$keep_types)
+  peak_counts <- FeatureMatrix(fragments = Fragments(drg[["ATAC"]]), features = new_peaks, cells = colnames(drg))
+  drg[["peaks"]] <- CreateChromatinAssay(peak_counts, fragments = Fragments(drg[["ATAC"]]),
+                                         annotation = Annotation(drg[["ATAC"]]), min.cells = 10)
+  DefaultAssay(drg) <- "peaks"
+  drg <- RegionStats(drg, genome = BSgenome.Mmusculus.UCSC.mm10)            # [fix] was run twice
+  drg <- AddMotifs(drg, genome = BSgenome.Mmusculus.UCSC.mm10, pfm = pfm)   # [fix] was run twice
+  drg <- ensure_ln(drg)
+  saveRDS(drg, drg_file)
+}
+DefaultAssay(drg) <- "peaks"
+table(drg$cell_type, drg$condition)
+
+# Optional: a peaks assay for ALL nuclei (needed for chromVAR on `combined`).
+# [fix] the old code counted only the neuron nuclei (cells = colnames(drg)) into an assay for `combined`.
+# Note: min.cells is applied to all nuclei here, so the peak set differs slightly from drg's; do not mix tables between the two objects.
+build_combined_peaks <- function() {
+  pc <- FeatureMatrix(fragments = Fragments(combined[["ATAC"]]), features = new_peaks, cells = colnames(combined))
+  combined[["peaks"]] <- CreateChromatinAssay(pc, fragments = Fragments(combined[["ATAC"]]),
+                                              annotation = Annotation(combined[["ATAC"]]), min.cells = 10)
+  DefaultAssay(combined) <- "peaks"
+  combined <- RegionStats(combined, genome = BSgenome.Mmusculus.UCSC.mm10)
+  combined <- AddMotifs(combined, genome = BSgenome.Mmusculus.UCSC.mm10, pfm = pfm)
+  ensure_ln(combined)
+}
+#combined <- build_combined_peaks()      # slow: all nuclei
+
+# =============================================================================
+# 6. Differential accessibility framework
+# =============================================================================
+depth_of <- function(obj) Matrix::colSums(GetAssayData(obj, assay = "peaks", layer = "counts"))
+
+add_cpm <- function(res, obj, g1, g2) {
+  cnt <- GetAssayData(obj, assay = "peaks", layer = "counts")
+  i1 <- colnames(obj)[obj$condition == g1]; i2 <- colnames(obj)[obj$condition == g2]
+  s1 <- Matrix::rowSums(cnt[, i1]); s2 <- Matrix::rowSums(cnt[, i2])
+  res$lfc_cpm  <- log2((s1 / sum(s1) * 1e6 + 1) / (s2 / sum(s2) * 1e6 + 1))[res$peak]
+  res$mean_acc <- ((s1 + s2) / (length(i1) + length(i2)))[res$peak]
+  res$total    <- (s1 + s2)[res$peak]
+  res
+}
+
+run_da <- function(obj, g1, g2, min.pct = cfg$min.pct) {
+  Idents(obj) <- "condition"
+  r <- FindMarkers(obj, assay = "peaks_ln", ident.1 = g1, ident.2 = g2,
+                   test.use = "wilcox", min.pct = min.pct, logfc.threshold = 0)
+  r$peak <- rownames(r); add_cpm(r, obj, g1, g2)
+}
+
+good <- function(x, min_total, min_pct) !is.na(x$lfc_cpm) & x$total >= min_total & pmax(x$pct.1, x$pct.2) >= min_pct
+
+get_sets <- function(da, pk = cfg$peak) {
+  ok  <- good(da, pk$min_total, pk$min_pct) & !is.na(da$p_val)
+  sig <- ok & da$p_val < pk$p & abs(da$lfc_cpm) > pk$lfc
+  list(open = da$peak[sig & da$lfc_cpm > 0], closed = da$peak[sig & da$lfc_cpm < 0], bg = da$peak[ok & !sig])
+}
+
+thin_group <- function(obj, g1, g2, seed = cfg$seed) {          # thin the deeper group so the group medians match
+  two <- subset(obj, cells = colnames(obj)[obj$condition %in% c(g1, g2)])
+  cnt <- as(GetAssayData(two, assay = "peaks", layer = "counts"), "CsparseMatrix")
+  n <- Matrix::colSums(cnt)
+  m1 <- median(n[two$condition == g1]); m2 <- median(n[two$condition == g2])
+  deeper <- if (m1 > m2) g1 else g2; ratio <- min(m1, m2) / max(m1, m2)
+  message("  thinning ", deeper, " by ", round(ratio, 2))
+  set.seed(seed)
+  pv <- rep(ifelse(two$condition == deeper, ratio, 1), diff(cnt@p))
+  cnt@x <- as.numeric(rbinom(length(cnt@x), size = as.integer(cnt@x), prob = pv))
+  cnt <- Matrix::drop0(cnt)
+  out <- two
+  out[["peaks"]]    <- CreateAssayObject(counts = cnt)          # thinned counts (no fragments: no coverage plots from this copy)
+  out[["peaks_ln"]] <- CreateAssayObject(counts = cnt)
+  out <- NormalizeData(out, assay = "peaks_ln", normalization.method = "LogNormalize", scale.factor = 1e4)
+  Idents(out) <- "condition"; out
+}
+
+depth_ratio <- function(obj, g1, g2) {
+  d <- depth_of(obj); m1 <- median(d[obj$condition == g1]); m2 <- median(d[obj$condition == g2])
+  list(ratio = min(m1, m2) / max(m1, m2), g1_deeper = m1 > m2)
+}
+
+null_thin <- function(obj, cond, target_ratio, g1_deeper = FALSE, seed = cfg$seed + 1,
+                      min.pct = cfg$min.pct, strengths = c(0.25, 0.5, 1, 1.5, 2, 3, 4)) {
+  s <- subset(obj, cells = colnames(obj)[obj$condition == cond]); d <- log(depth_of(s))
+  set.seed(seed); u <- runif(ncol(s)); dir <- if (g1_deeper) 1 else -1
+  lab <- function(k) ifelse(u < plogis(dir * (d - median(d)) * k), "A", "B")
+  ratio_for <- function(k) { g <- lab(k); a <- median(exp(d[g == "A"])); b <- median(exp(d[g == "B"])); min(a, b) / max(a, b) }
+  rs <- sapply(strengths, ratio_for); k <- strengths[which.min(abs(rs - target_ratio))]
+  message("  null: strength ", k, " gives depth ratio ", round(rs[strengths == k], 2), " (target ", round(target_ratio, 2), ")")
+  if (abs(rs[strengths == k] - target_ratio) > 0.1) warning("null depth ratio is far from the target; widen `strengths`")
+  s$condition <- lab(k); run_da(thin_group(s, "A", "B"), "A", "B", min.pct)
+}
+
+prep_motifs <- function(obj, assay = "peaks") {
+  m <- Motifs(obj[[assay]]); if (is.null(m)) stop("Run AddMotifs() on the peaks assay first.")
+  mm <- m@data; colnames(mm) <- make.unique(unlist(m@motif.names)[colnames(mm)])
+  meta <- obj[[assay]][[]]; if (!"GC.percent" %in% colnames(meta)) stop("Run RegionStats() first.")
+  list(mm = mm, gc = setNames(meta$GC.percent, rownames(meta)))
+}
+
+match_bg <- function(da, set, pool, mot, mult = 3, seed = cfg$seed) {
+  set.seed(seed); all_p <- c(set, pool); tot <- da$total[match(all_p, da$peak)]
+  cb <- cut(tot, unique(quantile(tot, seq(0, 1, length.out = 6), na.rm = TRUE)), include.lowest = TRUE)
+  gb <- cut(mot$gc[all_p], unique(quantile(mot$gc[all_p], seq(0, 1, length.out = 5), na.rm = TRUE)), include.lowest = TRUE)
+  key <- setNames(paste(cb, gb), all_p); ks <- key[set]; kp <- key[pool]
+  unlist(lapply(unique(ks), function(k) { cand <- pool[kp == k]; n <- min(length(cand), mult * sum(ks == k)); if (n > 0) sample(cand, n) }))
+}
+
+fast_enrich <- function(set, bg, mot) {
+  mm <- mot$mm; set <- intersect(set, rownames(mm)); bg <- intersect(bg, rownames(mm))
+  a <- Matrix::colSums(mm[set, , drop = FALSE]); b <- Matrix::colSums(mm[bg, , drop = FALSE]); N <- length(set) + length(bg)
+  data.frame(motif.name = colnames(mm), hit_set = a, hit_bg = b,
+             fold = (a / length(set)) / pmax(b / length(bg), 1e-9),
+             p = phyper(a - 1, a + b, N - a - b, length(set), lower.tail = FALSE))
+}
+
+motif_enrich <- function(da, source, mot, cfg) {
+  s <- get_sets(da, cfg$peak)
+  do.call(rbind, lapply(c("open", "closed"), function(dir) {
+    if (length(s[[dir]]) < cfg$motif$min_set) return(NULL)
+    r <- fast_enrich(s[[dir]], match_bg(da, s[[dir]], s$bg, mot), mot)
+    r$padj <- p.adjust(r$p, method = "BH"); r$direction <- dir; r$source <- source; r
+  }))
+}
+
+calib <- function(da, pk = cfg$peak) {                          # [fix] replaces the undefined summ()
+  if (is.null(da)) return(c(tested = NA, frac_p05 = NA, n_open = NA, n_closed = NA))
+  ok <- good(da, pk$min_total, pk$min_pct); s <- get_sets(da, pk)
+  c(tested = sum(ok), frac_p05 = round(mean(da$p_val[ok] < 0.05, na.rm = TRUE), 3), n_open = length(s$open), n_closed = length(s$closed))
+}
+
+motif_pass <- function(motifs, cfg) {
+  g <- function(src, dir) {
+    if (is.null(motifs)) return(NA_integer_)
+    x <- motifs[motifs$source == src & motifs$direction == dir, ]
+    if (nrow(x) == 0) NA_integer_ else sum(x$padj < cfg$motif$padj & x$fold > cfg$motif$fold)
+  }
+  c(real_open_motifs = g("real", "open"), null_open_motifs = g("null", "open"),
+    real_closed_motifs = g("real", "closed"), null_closed_motifs = g("null", "closed"))
+}
+
+analyze_subset <- function(parent, name, types = NULL, exclude = NULL, mot, cfg) {
+  keep <- rep(TRUE, ncol(parent))
+  if (!is.null(types))   keep <- keep & parent$cell_type %in% types
+  if (!is.null(exclude)) keep <- keep & !(parent$cell_type %in% exclude)
+  s <- subset(parent, cells = colnames(parent)[keep]); comp <- table(s$cell_type, s$condition)
+  message("Subset '", name, "': ", ncol(s), " nuclei"); print(comp)
+  dir.create(file.path(cfg$out_root, name), showWarnings = FALSE, recursive = TRUE)
+  results <- list(); rows <- list()
+  for (cmp in names(cfg$comparisons)) {
+    g1 <- cfg$comparisons[[cmp]][1]; g2 <- cfg$comparisons[[cmp]][2]; n <- table(s$condition)
+    if (!all(c(g1, g2) %in% names(n)) || any(n[c(g1, g2)] < cfg$min_nuclei)) {
+      message("  ", cmp, ": skipped (fewer than ", cfg$min_nuclei, " nuclei in a condition)"); next
+    }
+    message("  ", cmp); dr <- depth_ratio(s, g1, g2)
+    da_real <- run_da(thin_group(s, g1, g2), g1, g2)
+    da_null <- if (n[[g2]] >= 2 * cfg$min_nuclei) null_thin(s, cond = g2, target_ratio = dr$ratio, g1_deeper = dr$g1_deeper) else NULL
+    if (is.null(da_null)) message("  ", cmp, ": no null built (control library too small); interpret with care")
+    motifs <- rbind(motif_enrich(da_real, "real", mot, cfg), if (!is.null(da_null)) motif_enrich(da_null, "null", mot, cfg))
+    if (!is.null(motifs)) { motifs$comparison <- cmp; motifs$subset <- name }
+    cr <- calib(da_real); names(cr) <- paste0("real_", names(cr)); cn <- calib(da_null); names(cn) <- paste0("null_", names(cn))
+    rows[[cmp]] <- cbind(data.frame(subset = name, comparison = cmp, n_group = n[[g1]], n_control = n[[g2]], depth_ratio = round(dr$ratio, 2)),
+                         as.data.frame(as.list(c(cr, cn, motif_pass(motifs, cfg)))))
+    results[[cmp]] <- list(da_real = da_real, da_null = da_null, motifs = motifs)
+  }
+  out <- list(summary = if (length(rows)) do.call(rbind, rows) else NULL, results = results, composition = comp)
+  saveRDS(out, file.path(cfg$out_root, name, "results.rds")); out
+}
+
+# =============================================================================
+# 7. Run subsets
+# =============================================================================
+mot <- prep_motifs(drg)
+subsets <- list(
+  all_neurons = list(),
+  PEP   = list(types = cfg$pep_types),
+  CLTMR = list(types = "C-LTMR"),
+  LTMR  = list(types = c("Abeta-like (Asic3+)", "Abeta-LTMR-like (Pou6f2+)")),
+  NP    = list(types = c("NP1 non-peptidergic nociceptors", "NP3 itch neurons (Sst+)")),
+  TRPM8 = list(types = "TRPM8 cold-sensing neurons")
+)
+stopifnot(length(setdiff(unlist(lapply(subsets, `[[`, "types")), unique(drg$cell_type))) == 0)
+
+results <- list()
+for (nm in names(subsets))
+  results[[nm]] <- analyze_subset(drg, nm, types = subsets[[nm]]$types, exclude = subsets[[nm]]$exclude, mot = mot, cfg = cfg)
+summary_all <- do.call(rbind, lapply(results, `[[`, "summary"))
+write.csv(summary_all, file.path(cfg$out_root, "summary_all_subsets.csv"), row.names = FALSE)
+summary_all          # compare real_* with null_* before interpreting anything
+
+# =============================================================================
+# 8. Peak annotation and plotting functions
+# =============================================================================
+pick <- function(da, obj = drg, pk = cfg$peak, padj = NULL) {
+  keep <- good(da, pk$min_total, pk$min_pct) & da$p_val < pk$p & abs(da$lfc_cpm) > pk$lfc
+  if (!is.null(padj)) keep <- keep & da$p_val_adj < padj
+  s <- da[keep, ]
+  if (nrow(s) == 0) { message("No peaks pass these settings."); return(s) }
+  DefaultAssay(obj) <- "peaks"
+  cf <- ClosestFeature(obj, regions = s$peak)
+  s <- cbind(s, cf[, c("gene_name", "distance")])
+  s$direction <- ifelse(s$lfc_cpm > 0, "open", "closed")
+  s <- s[order(s$p_val), ]
+  message(nrow(s), " peaks: ", sum(s$direction == "open"), " open, ", sum(s$direction == "closed"), " closed"); s
+}
+
+# Coverage around a gene. `highlight` chooses which tested peaks are shaded:
+# "open" = red (the default here), "closed" = blue, "ns" = light grey.
+plot_gene_bulk <- function(object, gene, bulk = NULL, upstream = 50000, downstream = 50000,
+                           group.by = NULL, idents = NULL, assay = "peaks", expression.assay = "SCT",
+                           scale_bulk = TRUE, bulk_height = 1, cov_height = 5, right_width = 1.5,
+                           motifs = NULL, motif_p = 5e-5, motif_height = 0.4,
+                           da_list = NULL, diff_height = 0.5, shade_coverage = TRUE) {
+  if (!assay %in% SeuratObject::Assays(object)) {
+    stop("Assay '", assay, "' is not in this object.")
+  }
+  ann <- Annotation(object[[assay]])
+  hit <- keepStandardChromosomes(ann[toupper(ann$gene_name) == toupper(gene)], pruning.mode = "coarse")
+  if (length(hit) == 0) stop("Gene '", gene, "' not found in the annotation.")
+  gene_use <- unique(hit$gene_name)[1]
+  g <- range(hit[seqnames(hit) == as.character(seqnames(hit))[1]], ignore.strand = TRUE)[1]
+  chrom <- as.character(seqnames(g)); x0 <- max(1, start(g) - upstream); x1 <- end(g) + downstream
+  reg_str <- paste(chrom, x0, x1, sep = "-")
+  
+  dp <- NULL; hl <- NULL
+  if (!is.null(da_list)) {
+    dp <- diff_peaks_window(da_list, chrom, x0, x1)
+    if (is.null(dp) || nrow(dp) == 0) {
+      message("no significant open peaks in this window")
+      dp <- NULL
+    } else if (shade_coverage) {
+      hl <- GRanges(dp$chr, IRanges(dp$start, dp$end)); hl$color <- dp$color
+    }
+  }
+  
+  # 1. Resolve expression feature safely
+  expr_feat <- NULL
+  if (!is.null(expression.assay) && expression.assay %in% SeuratObject::Assays(object) &&
+      gene_use %in% rownames(object[[expression.assay]])) {
+    expr_feat <- gene_use
+  } else if ("RNA" %in% SeuratObject::Assays(object) &&
+             gene_use %in% rownames(object[["RNA"]])) {
+    expression.assay <- "RNA"
+    expr_feat <- gene_use
+  }
+  
+  # 2. Build single-panel Signac tracks so patchwork aligns all left/right x-axes
+  p_sc <- CoveragePlot(
+    object = object, region = reg_str, assay = assay,
+    features = NULL, peaks = FALSE, annotation = FALSE,
+    group.by = group.by, idents = idents,
+    extend.upstream = 0, extend.downstream = 0, region.highlight = hl
+  ) + theme(axis.text.x = element_blank(), axis.ticks.x = element_blank(), axis.title.x = element_blank())
+  
+  p_peaks <- PeakPlot(object = object, region = reg_str, assay = assay) +
+    theme(axis.text.x = element_blank(), axis.ticks.x = element_blank(), axis.title.x = element_blank())
+  
+  p_genes <- AnnotationPlot(object = object, region = reg_str, assay = assay)
+  
+  panels <- list(); hts <- numeric(0)
+  
+  # 3. Bulk tracks
+  if (!is.null(bulk)) {
+    bulk_df <- do.call(rbind, lapply(names(bulk), function(n) {
+      b <- as.data.frame(bulk[[n]]); b <- b[b$chr == chrom & b$end >= x0 & b$start <= x1, ]
+      if (nrow(b) == 0) return(NULL)
+      if (scale_bulk) b$score <- b$score / max(b$score)
+      b$track <- n; b
+    }))
+    if (!is.null(bulk_df) && nrow(bulk_df) > 0) {
+      bulk_df$track <- factor(bulk_df$track, levels = names(bulk))
+      p_bulk <- ggplot(bulk_df, aes(x = (start + end) / 2, y = score)) + geom_area(fill = "grey40") +
+        facet_grid(track ~ ., scales = if (scale_bulk) "fixed" else "free_y", switch = "y") +
+        scale_x_continuous(limits = c(x0, x1), expand = c(0, 0)) +
+        coord_cartesian(xlim = c(x0, x1), expand = FALSE) +
+        labs(x = NULL, y = NULL) + theme_classic() +
+        theme(axis.text.x = element_blank(), axis.ticks.x = element_blank(), axis.line.x = element_blank(),
+              strip.background = element_blank(), strip.placement = "outside",
+              strip.text.y.left = element_text(angle = 0, hjust = 1))
+      panels <- c(panels, list(p_bulk)); hts <- c(hts, bulk_height * length(unique(bulk_df$track)))
+    }
+  }
+  
+  # 4. Differential peak track
+  if (!is.null(dp)) {
+    nm <- names(da_list); cols <- attr(dp, "cols")
+    rows <- do.call(rbind, lapply(seq_along(nm), function(i) {
+      d <- dp[dp[[nm[i]]], , drop = FALSE]; if (nrow(d) == 0) return(NULL)
+      data.frame(start = d$start, end = d$end, y = length(nm) - i + 1, category = d$category)
+    }))
+    if (!is.null(rows) && nrow(rows) > 0) {
+      p_diff <- ggplot(rows, aes(xmin = start, xmax = end, ymin = y - 0.35, ymax = y + 0.35, fill = category)) + geom_rect() +
+        scale_fill_manual(values = cols, limits = names(cols), drop = FALSE, name = "Significantly open") +
+        scale_x_continuous(limits = c(x0, x1), expand = c(0, 0)) +
+        coord_cartesian(xlim = c(x0, x1), expand = FALSE) +
+        scale_y_continuous(breaks = rev(seq_along(nm)), labels = nm, limits = c(0.4, length(nm) + 0.6)) +
+        labs(x = NULL, y = NULL) + theme_classic() +
+        theme(axis.text.x = element_blank(), axis.ticks.x = element_blank(), axis.line.x = element_blank(),
+              axis.text.y = element_text(size = 8), legend.position = "top", legend.key.size = unit(0.35, "cm"))
+      panels <- c(panels, list(p_diff)); hts <- c(hts, diff_height * length(nm) + 0.3)
+    }
+  }
+  
+  # 5. Motif track
+  if (!is.null(motifs)) {
+    mdf <- motif_hits(motifs, chrom, x0, x1, p.cutoff = motif_p)
+    if (!is.null(mdf) && nrow(mdf) > 0) {
+      k <- nlevels(mdf$motif)
+      p_motif <- ggplot(mdf, aes(xmin = start, xmax = end, ymin = as.numeric(motif) - 0.35, ymax = as.numeric(motif) + 0.35, fill = motif)) +
+        geom_rect() + scale_x_continuous(limits = c(x0, x1), expand = c(0, 0)) +
+        coord_cartesian(xlim = c(x0, x1), expand = FALSE) +
+        scale_y_continuous(breaks = seq_len(k), labels = levels(mdf$motif), limits = c(0.4, k + 0.6)) +
+        guides(fill = "none") + labs(x = NULL, y = NULL) + theme_classic() +
+        theme(axis.text.x = element_blank(), axis.ticks.x = element_blank(), axis.line.x = element_blank(),
+              axis.text.y = element_text(size = 7))
+      panels <- c(panels, list(p_motif)); hts <- c(hts, motif_height * k)
+    }
+  }
+  
+  # 6. Combine all genomic tracks into a single flat stack
+  all_tracks <- c(panels, list(p_sc, p_peaks, p_genes))
+  all_heights <- c(hts, cov_height, 0.4, 0.8)
+  left_col <- wrap_plots(all_tracks, ncol = 1, heights = all_heights)
+  
+  if (is.null(expr_feat)) return(left_col)
+  
+  # 7. Place ExpressionPlot on the right aligned strictly with p_sc
+  p_expr <- ExpressionPlot(object = object, features = expr_feat, assay = expression.assay,
+                           group.by = group.by, idents = idents)
+  right_tracks <- c(
+    lapply(panels, function(x) plot_spacer()),
+    list(p_expr, plot_spacer(), plot_spacer())
+  )
+  right_col <- wrap_plots(right_tracks, ncol = 1, heights = all_heights)
+  
+  wrap_plots(left_col, right_col, ncol = 2, widths = c(10, right_width))
+}
+
+motif_panel <- function(m, direction = "open", n_top = 8, better_only = FALSE, p_col = "p",
+                        families = list(`AP-1` = "^(JUN|FOS|ATF|BATF)", `RUNX|HOXB|KLF|STAT` = "^(RUNX|HOXB|KLF|STAT)")) {
+  if (better_only) { b <- motif_better(m, p_col = p_col); m <- m[motif_keys(m) %in% motif_keys(b[b$keep, ]), ] }
+  fam <- function(x) { o <- rep(NA_character_, length(x)); for (f in names(families)) o[is.na(o) & grepl(families[[f]], x, ignore.case = TRUE)] <- f; o }
+  x <- m[m$direction == direction, ]; x$family <- fam(x$motif.name); x <- x[!is.na(x$family), ]
+  rx <- x[x$source == "real", ]
+  keep <- unique(unlist(lapply(split(rx, interaction(rx$family, rx$comparison)), function(z) head(z$motif.name[order(z$padj)], n_top))))
+  if (length(keep) == 0) return(ggplot() + labs(title = "No motifs in these families that score better in real than null") + theme_void())
+  full <- expand.grid(motif.name = keep, comparison = unique(x$comparison), source = c("real", "null"), stringsAsFactors = FALSE)
+  dd <- merge(full, x[, c("motif.name", "comparison", "source", "fold")], all.x = TRUE)
+  dd$family <- fam(dd$motif.name); dd$motif.name <- factor(dd$motif.name, levels = rev(keep[order(fam(keep), keep)]))
+  ggplot(dd, aes(motif.name, fold, fill = source)) +
+    geom_col(position = position_dodge(preserve = "single", width = 0.8), width = 0.75, na.rm = TRUE) +
+    geom_hline(yintercept = 1, linetype = 2) + coord_flip() +
+    facet_grid(family ~ comparison, scales = "free_y", space = "free_y") +
+    scale_fill_manual(values = c(real = "firebrick", null = "grey60")) +
+    labs(x = NULL, y = "Fold enrichment", fill = NULL, title = paste("Motif families in", direction, "peaks")) + theme_classic()
+}
+
+m <- collect_motifs(results$all_neurons)
+motif_vs_null <- motif_better(m)                                        # every real motif with its null values and keep / better flags
+print(aggregate(cbind(n = 1, better, keep) ~ comparison + direction, data = motif_vs_null, FUN = sum))   # tested, beat the null, pass all rules
+write.csv(motif_vs_null, file.path(cfg$out_root, "all_neurons_motif_vs_null.csv"), row.names = FALSE)
+fig <- motif_dots(m) / motif_panel(m) + plot_layout(heights = c(2, 1.6))
+fig
+ggsave(file.path(cfg$out_root, "all_neurons_motifs.pdf"), fig, width = 11, height = 13)
+write.csv(m, file.path(cfg$out_root, "all_neurons_motif_table.csv"), row.names = FALSE)
+# other colour options:  motif_dots(m, color = "sqrt")   motif_dots(m, color = "by_comparison")   motif_dots(m, better_only = FALSE)
+# the same for PEP:  mp <- collect_motifs(results$PEP); motif_dots(mp) / motif_panel(mp)
+
+# Peak-level plots (use the real tables; coverage needs drg, not the thinned copies)
+# =============================================================================
+
+plot_gene_da <- function(obj, gene, da, conds, upstream = 20000, downstream = 20000,
+                         p = cfg$peak$p, lfc = cfg$peak$lfc, show_ns = TRUE, cell_type = NULL,
+                         min_total = cfg$peak$min_total, min_pct = cfg$peak$min_pct) {
+  DefaultAssay(obj) <- "peaks"
+  if (!is.null(cell_type)) obj <- subset(obj, subset = cell_type %in% !!cell_type)
+  obj$condition <- factor(obj$condition, levels = conds)
+  Idents(obj) <- "condition"
+  
+  gc <- LookupGeneCoords(obj, gene, assay = "peaks")
+  if (is.null(gc)) stop("'", gene, "' not found in the annotation; check the case of the name.")
+  win <- Extend(gc, upstream = upstream, downstream = downstream)
+  
+  pk <- StringToGRanges(da$peak, sep = c("-", "-"))
+  d  <- da[overlapsAny(pk, win) & good(da, min_total, min_pct), ]      # only peaks that were tested
+  d$class <- ifelse(d$p_val < p & d$lfc_cpm > lfc, "open", ifelse(d$p_val < p & d$lfc_cpm < -lfc, "closed", "ns"))
+  print(d[order(d$p_val), c("peak", "lfc_cpm", "p_val", "p_val_adj", "total", "class")])
+  
+  keep <- if (show_ns) d else d[d$class != "ns", ]
+  hl <- NULL
+  if (nrow(keep) > 0) {
+    hl <- StringToGRanges(keep$peak, sep = c("-", "-"))
+    hl$color <- c(open = "firebrick", closed = "steelblue", ns = "grey80")[keep$class]
+  }
+  
+  # Safely fall back to RNA or omit violin if gene is absent from SCT
+  expr_feat <- if (gene %in% rownames(obj[["SCT"]])) gene else NULL
+  expr_assay <- "SCT"
+  if (is.null(expr_feat) && "RNA" %in% SeuratObject::Assays(obj) && gene %in% rownames(obj[["RNA"]])) {
+    expr_feat <- gene; expr_assay <- "RNA"
+  }
+  
+  CoveragePlot(obj, region = gene, features = expr_feat, assay = "peaks", expression.assay = expr_assay,
+               idents = conds, group.by = "condition",
+               extend.upstream = upstream, extend.downstream = downstream, region.highlight = hl)
+}
+
+ma_plot <- function(da, title, obj = drg, pk = cfg$peak, n_label = 15, genes_of_interest = NULL) {
+  sel <- pick(da, obj = obj, pk = pk)
+  d <- da[!is.na(da$lfc_cpm) & da$mean_acc > 0, ]
+  d$class <- "not selected"
+  d$class[d$peak %in% sel$peak[sel$direction == "open"]]   <- "open"
+  d$class[d$peak %in% sel$peak[sel$direction == "closed"]] <- "closed"
+  d$class <- factor(d$class, levels = c("not selected", "closed", "open"))
+  
+  cand <- sel[!is.na(sel$gene_name) & sel$distance < 20000 & !grepl("^GM[0-9]|RIK$", sel$gene_name), ]
+  cand <- cand[!duplicated(cand$gene_name), ]
+  lab <- head(cand, n_label)
+  if (!is.null(genes_of_interest)) lab <- rbind(lab, cand[toupper(cand$gene_name) %in% toupper(genes_of_interest), ])
+  lab <- merge(lab[!duplicated(lab$peak), c("peak", "gene_name")], d[, c("peak", "mean_acc", "lfc_cpm")], by = "peak")
+  
+  ggplot(d, aes(mean_acc, lfc_cpm, colour = class)) +
+    geom_point(data = d[d$class == "not selected", ], size = 0.4, alpha = 0.35) +
+    geom_point(data = d[d$class != "not selected", ], size = 1.1) +
+    geom_hline(yintercept = c(-pk$lfc, 0, pk$lfc), linetype = c(2, 1, 2), colour = "grey50") +
+    geom_text_repel(data = lab, aes(label = gene_name), colour = "black", size = 3, max.overlaps = Inf) +
+    scale_x_log10() +
+    scale_colour_manual(values = c("not selected" = "grey70", closed = "steelblue", open = "firebrick"), drop = FALSE) +
+    labs(x = "Mean accessibility (counts per nucleus, log10)", y = "log2 fold change (CPM)", title = title, colour = NULL) +
+    theme_classic()
+}
+
+da5  <- results$all_neurons$results[["5 dpw"]]$da_real
+da60 <- results$all_neurons$results[["60 dpw"]]$da_real
+ma_plot(da5,  "5 dpw vs unwounded")
+ma_plot(da60, "60 dpw vs 60d control")
+
+rbind(`5dpw vs unwounded` = calib(da5), `60dpw vs 60d control` = calib(da60))
+
+# =============================================================================
+# 10. chromVAR, called directly (Signac 1.17 no longer has RunChromVAR())
+# =============================================================================
+suppressPackageStartupMessages({ library(chromVAR); library(SummarizedExperiment); library(BiocParallel) })
+register(SerialParam())
+
+run_chromvar <- function(obj, assay = "peaks", genome = BSgenome.Mmusculus.UCSC.mm10,
+                         motifs = NULL, min_nuclei = 10, new.assay = "chromvar") {
+  mo <- Motifs(obj[[assay]]); if (is.null(mo)) stop("No motif object on assay '", assay, "'. Run AddMotifs() first.")
+  cnt <- as(GetAssayData(obj, assay = assay, layer = "counts"), "CsparseMatrix")
+  rr  <- granges(obj[[assay]]); names(rr) <- rownames(cnt)
+  mm  <- mo@data[rownames(cnt), , drop = FALSE]
+  colnames(mm) <- make.unique(unlist(mo@motif.names)[colnames(mm)])           # readable motif names, not MA0605.2 IDs
+  if (!is.null(motifs)) mm <- mm[, intersect(motifs, colnames(mm)), drop = FALSE]
+  keep <- Matrix::rowSums(cnt > 0) >= min_nuclei                              # [fix] empty peaks break getBackgroundPeaks()
+  cnt <- cnt[keep, ]; rr <- rr[keep]; mm <- mm[keep, , drop = FALSE]
+  se  <- SummarizedExperiment(assays = list(counts = cnt), rowRanges = rr)
+  se  <- addGCBias(se, genome = genome)
+  bg  <- getBackgroundPeaks(se)
+  dev <- computeDeviations(se, annotations = mm, background_peaks = bg)
+  z <- deviationScores(dev); colnames(z) <- colnames(cnt); z <- z[complete.cases(z), , drop = FALSE]
+  obj[[new.assay]] <- CreateAssayObject(data = z)                             # default assay is left unchanged
+  obj
+}
+
+# On the neurons (motifs already on drg[["peaks"]]):
+# drg <- run_chromvar(drg, motifs = grep("^(JUN|FOS|ATF|BATF|RUNX)", colnames(prep_motifs(drg)$mm), value = TRUE, ignore.case = TRUE))
+# On all nuclei (needs build_combined_peaks() first):
+# combined <- run_chromvar(combined, motifs = c("RUNX2", "JUN", "FOS"))
+DefaultAssay(combined) <- "chromvar"
+motif_id <- ConvertMotifID(combined, name = "Sox11", assay = "peaks")
+print(motif_id)
+FeaturePlot(combined, features = motif_id, split.by = "condition", pt.size = 0.5, order = TRUE, cols = c("lightgrey", "red"))
+# DefaultAssay(combined) <- "peaks"                                           # set it back afterwards
+FeaturePlot(combined, features = "NEFH", pt.size = 0.5, order = TRUE, cols = c("lightgrey", "red"))
+FeaturePlot(combined, features = "RBFOX3", pt.size = 0.5, order = TRUE, cols = c("lightgrey", "red"))
+FeaturePlot(combined, features = "TUBB3", pt.size = 0.5, order = TRUE, cols = c("lightgrey", "red"))
+FeaturePlot(combined, features = "TH", pt.size = 0.5, order = TRUE, cols = c("lightgrey", "red"))
+
+# =============================================================================
+# 11. Coverage with bulk ATAC tracks (bedGraphs converted from the bigWigs)
+# =============================================================================
+read_bulk <- function(path) data.table::fread(path, col.names = c("chr", "start", "end", "score"))
+
+# Motif matches inside a window: JASPAR matrices from `pfm`, scanned with motifmatchr; returns one row per hit
+motif_hits <- function(motifs, chrom, x0, x1, pfm_set = pfm, genome = BSgenome.Mmusculus.UCSC.mm10, p.cutoff = 5e-5) {
+  nms  <- vapply(pfm_set, TFBSTools::name, character(1))                       # motif names; the vector is named by JASPAR ID
+  want <- unique(toupper(c(motifs, sub("\\.[0-9]+$", "", motifs))))            # also matches names that make.unique() suffixed with .1
+  sel  <- pfm_set[toupper(nms) %in% want]
+  if (length(sel) == 0) { warning("none of these motifs is in the JASPAR set: ", paste(motifs, collapse = ", ")); return(NULL) }
+  pos  <- motifmatchr::matchMotifs(sel, GRanges(chrom, IRanges(x0, x1)), genome = genome, out = "positions", p.cutoff = p.cutoff)
+  df <- do.call(rbind, lapply(seq_along(pos), function(i) {
+    g <- pos[[i]]; if (length(g) == 0) return(NULL)
+    data.frame(motif = nms[[names(sel)[i]]], start = start(g), end = end(g),
+               score = if (is.null(g$score)) NA_real_ else g$score, stringsAsFactors = FALSE)
+  }))
+  if (is.null(df)) { message("no motif hits in this window at p < ", p.cutoff); return(NULL) }
+  df$motif <- factor(df$motif, levels = rev(unique(nms[names(sel)])))
+  df
+}
+
+# the motifs that beat the null in section 9 (real fold and p both better than null), strongest first
+enriched_motifs <- function(mv = motif_vs_null, cmp = "5 dpw", dir = "open", n = 5) {
+  b <- mv[mv$keep & mv$comparison == cmp & mv$direction == dir, ]
+  head(b$motif.name[order(b$p)], n)
+}
+
+# Peaks that are significantly OPEN in the two comparisons (same rule as get_sets(): cfg$peak), inside one window.
+# da_list = list("5 dpw" = da5, "60 dpw" = da60); category = open in the first only / the second only / both
+diff_peaks_window <- function(da_list, chrom, x0, x1, pk = cfg$peak) {
+  stopifnot(length(da_list) == 2, !is.null(names(da_list)))
+  nm <- names(da_list); opens <- lapply(da_list, function(da) get_sets(da, pk)$open)
+  all_pk <- unique(unlist(opens)); if (length(all_pk) == 0) return(NULL)
+  pp <- do.call(rbind, strsplit(all_pk, "-"))
+  df <- data.frame(peak = all_pk, chr = pp[, 1], start = as.integer(pp[, 2]), end = as.integer(pp[, 3]), stringsAsFactors = FALSE)
+  df <- df[df$chr == chrom & df$end >= x0 & df$start <= x1, ]
+  if (nrow(df) == 0) return(NULL)
+  for (n in nm) df[[n]] <- df$peak %in% opens[[n]]
+  both <- paste(nm[1], nm[2], sep = " + ")
+  cols <- setNames(c("red", "dodgerblue", "purple"), c(nm[1], nm[2], both))
+  df$category <- ifelse(df[[nm[1]]] & df[[nm[2]]], both, ifelse(df[[nm[1]]], nm[1], nm[2]))
+  df$color <- cols[df$category]; attr(df, "cols") <- cols
+  df
+}
+
+# object must have the assay with the peaks to draw AND the fragments: here `drg`, assay "peaks" = the new cell-type-specific peaks
+# (the old union peaks are in assay "ATAC"). motifs = NULL: no motif track.  motifs = c("JUN", "FOS", "ATF3") or enriched_motifs().
+# da_list = NULL: no differential peaks.  da_list = list("5 dpw" = da5, "60 dpw" = da60): a track of significant open peaks
+# (red = 5 dpw only, blue = 60 dpw only, purple = both) and, if shade_coverage = TRUE, the same colours over the coverage tracks.
+plot_gene_bulk <- function(object, gene, bulk = NULL, upstream = 50000, downstream = 50000,
+                           group.by = NULL, idents = NULL, assay = "peaks", expression.assay = "SCT",
+                           scale_bulk = TRUE, bulk_height = 1, cov_height = 5, right_width = 1,
+                           motifs = NULL, motif_p = 5e-5, motif_height = 0.4,
+                           da_list = NULL, shade_coverage = TRUE) {
+  if (!assay %in% SeuratObject::Assays(object)) {
+    stop("Assay '", assay, "' is not in this object.")
+  }
+  ann <- Annotation(object[[assay]])
+  hit <- keepStandardChromosomes(ann[toupper(ann$gene_name) == toupper(gene)], pruning.mode = "coarse")
+  if (length(hit) == 0) stop("Gene '", gene, "' not found in the annotation.")
+  gene_use <- unique(hit$gene_name)
+  g <- range(hit[seqnames(hit) == as.character(seqnames(hit))], ignore.strand = TRUE)
+  chrom <- as.character(seqnames(g)); x0 <- max(1, start(g) - upstream); x1 <- end(g) + downstream
+  
+  # Optional shaded highlight bands on the single-cell coverage tracks
+  hl <- NULL
+  if (!is.null(da_list) && shade_coverage) {
+    dp <- diff_peaks_window(da_list, chrom, x0, x1)
+    if (!is.null(dp) && nrow(dp) > 0) {
+      hl <- GRanges(dp$chr, IRanges(dp$start, dp$end)); hl$color <- dp$color
+    }
+  }
+  
+  # Safely resolve expression feature (SCT -> RNA -> none)
+  expr_feat <- NULL
+  if (!is.null(expression.assay) && expression.assay %in% SeuratObject::Assays(object) &&
+      gene_use %in% rownames(object[[expression.assay]])) {
+    expr_feat <- gene_use
+  } else if ("RNA" %in% SeuratObject::Assays(object) &&
+             gene_use %in% rownames(object[["RNA"]])) {
+    expression.assay <- "RNA"
+    expr_feat <- gene_use
+  } else {
+    right_width <- 0
+  }
+  
+  p_cov <- CoveragePlot(
+    object, region = paste(chrom, x0, x1, sep = "-"), features = expr_feat, assay = assay,
+    expression.assay = expression.assay, group.by = group.by, idents = idents,
+    extend.upstream = 0, extend.downstream = 0, region.highlight = hl
+  )
+  
+  panels <- list(); hts <- numeric(0)
+  
+  if (!is.null(bulk)) {
+    bulk_df <- do.call(rbind, lapply(names(bulk), function(n) {
+      b <- as.data.frame(bulk[[n]]); b <- b[b$chr == chrom & b$end >= x0 & b$start <= x1, ]
+      if (nrow(b) == 0) return(NULL)
+      if (scale_bulk) b$score <- b$score / max(b$score)
+      b$track <- n; b
+    }))
+    if (!is.null(bulk_df) && nrow(bulk_df) > 0) {
+      bulk_df$track <- factor(bulk_df$track, levels = names(bulk))
+      p_bulk <- ggplot(bulk_df, aes(x = (start + end) / 2, y = score)) + geom_area(fill = "grey40") +
+        facet_grid(track ~ ., scales = if (scale_bulk) "fixed" else "free_y", switch = "y") +
+        scale_x_continuous(limits = c(x0, x1), expand = c(0, 0)) +
+        labs(x = NULL, y = NULL) + theme_classic() +
+        theme(axis.text.x = element_blank(), axis.ticks.x = element_blank(), axis.line.x = element_blank(),
+              strip.background = element_blank(), strip.placement = "outside",
+              strip.text.y.left = element_text(angle = 90))
+      panels <- c(panels, list(p_bulk)); hts <- c(hts, bulk_height * length(unique(bulk_df$track)))
+    }
+  }
+  
+  if (!is.null(motifs)) {
+    mdf <- motif_hits(motifs, chrom, x0, x1, p.cutoff = motif_p)
+    if (!is.null(mdf) && nrow(mdf) > 0) {
+      k <- nlevels(mdf$motif)
+      p_motif <- ggplot(mdf, aes(xmin = start, xmax = end, ymin = as.numeric(motif) - 0.35, ymax = as.numeric(motif) + 0.35, fill = motif)) +
+        geom_rect() + scale_x_continuous(limits = c(x0, x1), expand = c(0, 0)) +
+        scale_y_continuous(breaks = seq_len(k), labels = levels(mdf$motif), limits = c(0.4, k + 0.6)) +
+        guides(fill = "none") + labs(x = NULL, y = NULL) + theme_classic() +
+        theme(axis.text.x = element_blank(), axis.ticks.x = element_blank(), axis.line.x = element_blank(),
+              axis.text.y = element_text(size = 7))
+      panels <- c(panels, list(p_motif)); hts <- c(hts, motif_height * k)
+    }
+  }
+  
+  if (length(panels) == 0) return(p_cov)
+  top <- if (right_width > 0) {
+    lapply(panels, function(p) p + plot_spacer() + plot_layout(widths = c(10, right_width)))
+  } else {
+    panels
+  }
+  wrap_plots(c(top, list(p_cov)), ncol = 1, heights = c(hts, cov_height))
+}
+
+ bulk <- list("Bulk uwd" = read_bulk("uwd_rep2_normalized.bedGraph.gz"), "Bulk 1dpw" = read_bulk("1dpw_rep2_normalized.bedGraph.gz"),
+              "Bulk 5dpw" = read_bulk("5dpw_rep2_normalized.bedGraph.gz"), "Bulk 62dpw" = read_bulk("62dpw_normalized.bedGraph.gz"), 
+              "Bulk 62dps" = read_bulk("62dps_normalized.bedGraph.gz"))
+ da_pair <- list("5 dpw" = da5, "60 dpw" = da60)         # differential tables from section 8 (all neurons, real)
+# the NEW peaks are in assay "peaks" of drg (neurons); use drg here, not combined
+# plot_gene_bulk(drg, "ATF3", bulk = bulk, group.by = "condition", da_list = da_pair)
+# plot_gene_bulk(drg, "ATF3", bulk = bulk, group.by = "condition", da_list = da_pair, motifs = c("JUN", "FOS", "ATF3"))
+ plot_gene_bulk(drg, "ATF3", bulk = bulk, group.by = "condition", da_list = da_pair,
+                motifs = enriched_motifs(cmp = "5 dpw", dir = "open", n = 5))      # motifs that beat the null in section 9
+ plot_gene_bulk(drg, "AIM2", bulk = bulk, group.by = "condition", da_list = da_pair,
+                motifs = enriched_motifs(cmp = "5 dpw", dir = "open", n = 5))  
+ # =============================================================================
+# 12. GO enrichment of the nearest genes of differential peaks (drg)
+
+# WHICH PEAKS GO IN, AND WHERE THE THRESHOLDS ARE (the GO software chooses nothing):
+#  1. Peak selection: get_sets(da, pk) with pk = cfg$peak: raw Wilcoxon p < pk$p, |lfc_cpm| > pk$lfc,
+#     and the peak must pass good(): total counts >= pk$min_total and detection in >= pk$min_pct of one group.
+#     "open" = lfc_cpm > 0, "closed" = lfc_cpm < 0. These are the same sets used in the motif analysis (section 9).
+#  2. Peak -> gene: the nearest gene (ClosestFeature). Peaks farther than cfg$go$max_dist from any gene are dropped.
+#  3. Universe: genes nearest to ALL tested peaks that pass good() (open + closed + unselected), same distance rule.
+#  4. Reporting: Benjamini-Hochberg adjusted p < cfg$go$padj over the terms tested; term size cfg$go$min_gs to max_gs.
+#  5. Peak classes: the whole analysis is repeated for each class in cfg$go$classes ("all", "promoter", "enhancer").
+#     promoter = peak overlaps [TSS - prom_up, TSS + prom_down] of any transcript (strand-aware);
+#     enhancer = putative enhancer: not a promoter, farther than enh_min_tss from every TSS, and not overlapping an exon
+#                (accessibility only: no histone marks are used, so these are enhancer-LIKE regions);
+#     within a class the target peaks AND the universe are restricted to that class, and an enhancer peak is linked to its
+#     nearest gene up to enh_max_dist (promoters and "all" use max_dist). Results carry the class in subset_name, e.g. "all_neurons [promoter]".
+suppressPackageStartupMessages({ library(clusterProfiler); library(org.Mm.eg.db) })   # BiocManager::install(c("clusterProfiler", "org.Mm.eg.db"))
+cfg$go <- list(max_dist = 50000, ont = "BP", padj = 0.05, min_genes = 10, min_gs = 10, max_gs = 500,
+               classes = c("all", "promoter", "enhancer"), prom_up = 2000, prom_down = 500, enh_min_tss = 2000, enh_max_dist = 100000)
+go_subsets <- c("all_neurons")        # add "PEP", "NP", ... to run more subsets
+
+# gene symbols in the annotation are upper case; org.Mm.eg.db uses mouse case, so map them back
+sym_all <- keys(org.Mm.eg.db, keytype = "SYMBOL")
+sym_map <- setNames(sym_all, toupper(sym_all)); sym_map <- sym_map[!duplicated(names(sym_map))]
+to_symbol <- function(x) unname(sym_map[toupper(x)])
+
+# nearest gene for EVERY peak in the assay: one slow call, cached, reused by GO
+peak_gene_file <- file.path(cfg$out_root, "peak_nearest_gene.rds")
+if (file.exists(peak_gene_file)) {
+  peak_gene <- readRDS(peak_gene_file)
+} else {
+  DefaultAssay(drg) <- "peaks"
+  cf_all <- ClosestFeature(drg, regions = rownames(drg[["peaks"]]))
+  if (!"query_region" %in% names(cf_all)) cf_all$query_region <- rownames(drg[["peaks"]])[seq_len(nrow(cf_all))]
+  peak_gene <- data.frame(peak = cf_all$query_region, gene = cf_all$gene_name, dist = cf_all$distance, stringsAsFactors = FALSE)
+  saveRDS(peak_gene, peak_gene_file)
+}
+
+# promoter / putative-enhancer class for EVERY peak, cached
+peak_class_file <- file.path(cfg$out_root, "peak_class.rds")
+if (file.exists(peak_class_file)) {
+  peak_class <- readRDS(peak_class_file)
+} else {
+  ann <- Annotation(drg[["peaks"]]); print(table(ann$type))                # which feature types the annotation has
+  feat <- if (any(ann$type == "transcript")) ann[ann$type == "transcript"] else if (any(ann$type == "gene")) ann[ann$type == "gene"] else ann
+  tss  <- suppressWarnings(promoters(feat, upstream = 0, downstream = 1))
+  zone <- suppressWarnings(promoters(feat, upstream = cfg$go$prom_up, downstream = cfg$go$prom_down))
+  nm_pk <- rownames(drg[["peaks"]]); pp <- do.call(rbind, strsplit(nm_pk, "-"))
+  pk_gr <- GRanges(pp[, 1], IRanges(as.integer(pp[, 2]), as.integer(pp[, 3])))
+  is_prom <- suppressWarnings(overlapsAny(pk_gr, zone, ignore.strand = TRUE))
+  dtss <- rep(NA_real_, length(pk_gr)); dn <- suppressWarnings(distanceToNearest(pk_gr, tss, ignore.strand = TRUE))
+  dtss[queryHits(dn)] <- mcols(dn)$distance
+  in_exon <- if (any(ann$type == "exon")) suppressWarnings(overlapsAny(pk_gr, ann[ann$type == "exon"], ignore.strand = TRUE)) else rep(FALSE, length(pk_gr))
+  cls <- ifelse(is_prom, "promoter", ifelse(!is.na(dtss) & dtss > cfg$go$enh_min_tss & !in_exon, "enhancer", "other"))
+  peak_class <- data.frame(peak = nm_pk, class = cls, dist_tss = dtss, stringsAsFactors = FALSE)
+  saveRDS(peak_class, peak_class_file)
+}
+table(peak_class$class)                                                    # how many peaks fall in each class
+peak_cls <- setNames(peak_class$class, peak_class$peak)
+in_class <- function(peaks, cl) if (cl == "all") rep(TRUE, length(peaks)) else unname(peak_cls[peaks]) %in% cl
+restrict_class <- function(s, cl) lapply(s, function(p) p[in_class(p, cl)])   # applied to open / closed / background alike
+
+genes_for <- function(peaks, max_dist = cfg$go$max_dist) {
+  pg <- peak_gene[match(peaks, peak_gene$peak), ]
+  pg <- pg[!is.na(pg$gene) & !is.na(pg$dist) & pg$dist <= max_dist, ]
+  g <- to_symbol(pg$gene); unique(g[!is.na(g)])
+}
+
+run_go <- function(genes, universe) {
+  if (length(genes) < cfg$go$min_genes) return(NULL)
+  enrichGO(gene = genes, universe = universe, OrgDb = org.Mm.eg.db, keyType = "SYMBOL", ont = cfg$go$ont,
+           pAdjustMethod = "BH", pvalueCutoff = 1, qvalueCutoff = 1,        # keep every term; the cutoff is applied below
+           minGSSize = cfg$go$min_gs, maxGSSize = cfg$go$max_gs)
+}
+
+go_one <- function(da, source, comparison, subset_name, pk = cfg$peak, class = "all") {
+  s   <- restrict_class(get_sets(da, pk), class)                            # targets and background limited to the class
+  md  <- if (class == "enhancer") cfg$go$enh_max_dist else cfg$go$max_dist
+  uni <- genes_for(c(s$open, s$closed, s$bg), md)
+  do.call(rbind, lapply(c("open", "closed"), function(dir) {
+    g <- genes_for(s[[dir]], md)
+    message("  ", subset_name, " ", comparison, " ", source, " ", dir, ": ", length(s[[dir]]), " peaks -> ", length(g), " genes (universe ", length(uni), ")")
+    eg <- run_go(g, uni)
+    if (is.null(eg) || nrow(eg@result) == 0) return(NULL)
+    r <- eg@result
+    r$gene_ratio <- r$Count / as.numeric(sub(".*/", "", r$GeneRatio))                           # share of annotated input genes in the term
+    r$direction <- dir; r$source <- source; r$comparison <- comparison; r$subset_name <- subset_name; r$peak_class <- class
+    r$n_peaks <- length(s[[dir]]); r$n_genes <- length(g); r$n_universe <- length(uni); r
+  }))
+}
+
+go_all <- do.call(rbind, lapply(go_subsets, function(nm)
+  do.call(rbind, lapply(cfg$go$classes, function(cl)
+    do.call(rbind, lapply(names(results[[nm]]$results), function(cmp) {
+      r <- results[[nm]]$results[[cmp]]; lab <- paste0(nm, " [", cl, "]")
+      rbind(go_one(r$da_real, "real", cmp, lab, class = cl),
+            if (!is.null(r$da_null)) go_one(r$da_null, "null", cmp, lab, class = cl))
+    }))))))
+write.csv(go_all, file.path(cfg$out_root, "GO_enrichment_all.csv"), row.names = FALSE)
+
+# how many terms pass, real vs null: the null shows what the pipeline produces by itself
+go_all$pass <- go_all$p.adjust < cfg$go$padj
+aggregate(pass ~ subset_name + comparison + direction + source, data = go_all, FUN = sum)
+
+go_dot <- function(go, source = "real", n = 8) {
+  x <- go[go$source == source & go$p.adjust < cfg$go$padj, ]
+  if (nrow(x) == 0) return(ggplot() + labs(title = paste0("No GO terms at padj < ", cfg$go$padj, " (", source, ")")) + theme_void())
+  x$group <- paste(x$subset_name, x$comparison, x$direction)
+  top <- do.call(rbind, lapply(split(x, x$group), function(z) head(z[order(z$p.adjust), ], n)))
+  top$Description <- factor(top$Description, levels = rev(unique(top$Description[order(top$p.adjust)])))
+  ggplot(top, aes(group, Description, size = Count, colour = -log10(p.adjust))) + geom_point() +
+    scale_colour_viridis_c(name = "-log10(adj p)") +
+    labs(x = NULL, y = NULL, title = paste("GO", cfg$go$ont, "of nearest genes:", source, "sets")) +
+    theme_bw() + theme(axis.text.x = element_text(angle = 30, hjust = 1))
+}
+go_dot(go_all, "real") | go_dot(go_all, "null")
+
+ggsave(file.path(cfg$out_root, "GO_dotplots_real_null.pdf"), go_dot(go_all, "real") | go_dot(go_all, "null"), width = 14, height = 7)
+
+# ---- null filter for GO terms, and the genes that drive the surviving terms ---------------------------------
+# A real term (adj p < cfg$go$padj) is DROPPED if the same term, in the same subset, comparison and direction, shows in the NULL
+#   (a) a higher term score, or  (b) a lower adjusted p-value.   Terms that do not appear in the null are kept.
+# Term score = median |lfc_cpm| over the term's driver genes, using each gene's strongest peak (real genes from the real table,
+#   null genes from the null table).  null_must_be_sig = TRUE compares only against null terms that are themselves
+#   significant (a null term "shows enrichment" only if it passes padj); FALSE compares against every null term.
+# No fold enrichment is computed and nothing is subtracted: this only filters.
+go_genes_long <- function(go, padj = cfg$go$padj, source = "real") {
+  x <- go[go$source == source & go$p.adjust < padj, ]
+  if (nrow(x) == 0) return(NULL)
+  do.call(rbind, lapply(seq_len(nrow(x)), function(i) {
+    data.frame(subset_name = x$subset_name[i], comparison = x$comparison[i], direction = x$direction[i],
+               ID = x$ID[i], Description = x$Description[i], p.adjust = x$p.adjust[i], Count = x$Count[i],
+               gene = strsplit(x$geneID[i], "/")[[1]], stringsAsFactors = FALSE)
+  }))
+}
+
+peak_evidence <- function(source = "real", subsets = go_subsets, pk = cfg$peak) {   # one row per selected peak with its nearest gene
+  tab <- if (source == "real") "da_real" else "da_null"
+  do.call(rbind, lapply(subsets, function(nm) do.call(rbind, lapply(cfg$go$classes, function(cl)
+    do.call(rbind, lapply(names(results[[nm]]$results), function(cmp) {
+      da <- results[[nm]]$results[[cmp]][[tab]]; if (is.null(da)) return(NULL)
+      s <- restrict_class(get_sets(da, pk), cl)
+      do.call(rbind, lapply(c("open", "closed"), function(dir) {
+        p <- s[[dir]]; if (length(p) == 0) return(NULL)
+        pg <- peak_gene[match(p, peak_gene$peak), ]; d <- da[match(p, da$peak), c("peak", "lfc_cpm", "p_val", "total")]
+        data.frame(subset_name = paste0(nm, " [", cl, "]"), comparison = cmp, direction = dir, d,
+                   gene = to_symbol(pg$gene), dist = pg$dist, peak_class = cl, stringsAsFactors = FALSE)
+      }))
+    }))))))
+}
+
+summarise_genes <- function(source) {                      # strongest peak per gene, per subset x comparison x direction
+  gp <- peak_evidence(source); if (is.null(gp)) return(NULL)
+  lim <- ifelse(gp$peak_class == "enhancer", cfg$go$enh_max_dist, cfg$go$max_dist)
+  gp <- gp[!is.na(gp$gene) & !is.na(gp$dist) & gp$dist <= lim, ]
+  do.call(rbind, lapply(split(gp, paste(gp$subset_name, gp$comparison, gp$direction, gp$gene)), function(z) {
+    i <- which.max(abs(z$lfc_cpm))
+    data.frame(subset_name = z$subset_name[1], comparison = z$comparison[1], direction = z$direction[1], gene = z$gene[1],
+               n_peaks = nrow(z), top_peak = z$peak[i], lfc_cpm = z$lfc_cpm[i], p_val = min(z$p_val), dist = min(z$dist))
+  }))
+}
+gene_summary      <- summarise_genes("real")
+gene_summary_null <- summarise_genes("null")
+
+add_term_score <- function(go) {                           # median |lfc_cpm| of each term's genes
+  gs <- rbind(cbind(gene_summary, source = "real"), if (!is.null(gene_summary_null)) cbind(gene_summary_null, source = "null"))
+  lk <- setNames(abs(gs$lfc_cpm), paste(gs$source, gs$subset_name, gs$comparison, gs$direction, gs$gene))
+  go$lfc_score <- vapply(seq_len(nrow(go)), function(i) {
+    v <- lk[paste(go$source[i], go$subset_name[i], go$comparison[i], go$direction[i], strsplit(go$geneID[i], "/")[[1]])]
+    if (all(is.na(v))) NA_real_ else median(v, na.rm = TRUE)
+  }, numeric(1))
+  go
+}
+
+key <- c("ID", "subset_name", "comparison", "direction")
+go_filter_null <- function(go, padj = cfg$go$padj, null_must_be_sig = TRUE) {
+  go   <- add_term_score(go)
+  real <- go[go$source == "real" & go$p.adjust < padj, c(key, "Description", "Count", "p.adjust", "lfc_score")]
+  null <- go[go$source == "null", c(key, "p.adjust", "lfc_score")]
+  names(null)[names(null) == "p.adjust"]  <- "padj_null"; names(null)[names(null) == "lfc_score"] <- "lfc_score_null"
+  m <- merge(real, null, by = key, all.x = TRUE)
+  has_null <- !is.na(m$padj_null) & (!null_must_be_sig | m$padj_null < padj)
+  m$null_higher_lfc <- has_null & !is.na(m$lfc_score) & !is.na(m$lfc_score_null) & m$lfc_score_null > m$lfc_score
+  m$null_lower_p    <- has_null & m$padj_null < m$p.adjust
+  m$keep <- !(m$null_higher_lfc | m$null_lower_p)
+  m
+}
+
+go_filtered <- go_filter_null(go_all)                      # every real significant term, with the null comparison and a keep flag
+go_filtered$n <- 1
+print(aggregate(cbind(n, keep, null_higher_lfc, null_lower_p) ~ subset_name + comparison + direction, data = go_filtered, FUN = sum))
+#   n = real significant terms, keep = survive, null_higher_lfc / null_lower_p = flagged for that reason (flags can overlap)
+write.csv(go_filtered, file.path(cfg$out_root, "GO_terms_filtered_vs_null.csv"), row.names = FALSE)
+
+# dot plot of the terms that survive the null filter (keep_only = FALSE also shows the dropped ones as open circles)
+go_filtered_dot <- function(gf, n = 8, keep_only = TRUE, order_by = c("p", "lfc", "count"),
+                            color_by = c("p", "lfc"), min_count = 1) {
+  # order_by: how terms are ranked within each column and down the y-axis
+  #   "p" = smallest adjusted p first; "lfc" = largest term score (median |lfc_cpm| of the driver genes) first; "count" = most genes first
+  # color_by: what the colour shows. min_count: terms with fewer driver genes are not eligible (use 3-5 with order_by = "lfc")
+  order_by <- match.arg(order_by); color_by <- match.arg(color_by)
+  x <- if (keep_only) gf[gf$keep, ] else gf
+  x <- x[x$Count >= min_count, ]
+  if (nrow(x) == 0) return(ggplot() + labs(title = "No GO terms to show") + theme_void())
+  x$metric <- switch(order_by, p = -log10(x$p.adjust), lfc = x$lfc_score, count = x$Count)
+  x$metric[is.na(x$metric)] <- -Inf                                    # terms without a score go last
+  x$group <- paste(x$subset_name, x$comparison, x$direction)
+  top <- do.call(rbind, lapply(split(x, x$group), function(z) head(z[order(-z$metric), ], n)))
+  top$Description <- factor(top$Description, levels = rev(unique(top$Description[order(-top$metric)])))
+  top$colour_value <- if (color_by == "p") -log10(top$p.adjust) else top$lfc_score
+  top$status <- ifelse(top$keep, "survives null filter", "dropped by null filter")
+  ggplot(top, aes(group, Description, size = Count, colour = colour_value, shape = status)) + geom_point() +
+    scale_colour_viridis_c(name = if (color_by == "p") "-log10(adj p)" else "median |lfc_cpm|\n(driver genes)") +
+    scale_shape_manual(values = c("survives null filter" = 16, "dropped by null filter" = 1), name = NULL) +
+    labs(x = NULL, y = NULL, title = paste0("GO ", cfg$go$ont, " terms (real) after the null filter; ranked by ", order_by)) +
+    theme_bw() + theme(axis.text.x = element_text(angle = 30, hjust = 1))
+}
+go_filtered_dot(go_filtered)
+go_filtered_dot(subset(go_filtered, subset_name == "all_neurons [all]"))
+ggsave(file.path(cfg$out_root, "GO_filtered_dotplot.pdf"), go_filtered_dot(go_filtered), width = 9, height = 7)
+
+plot_drivers <- FALSE          # TRUE to draw the gene x term tiles; the CSV export does not need them
+gl <- go_genes_long(go_all)
+if (is.null(gl)) {
+  message("No GO term passes padj < ", cfg$go$padj, " in the real data, so there are no driver genes to show.")
+  go_drivers <- NULL
+} else {
+  go_drivers <- merge(gl, gene_summary, by = c("subset_name", "comparison", "direction", "gene"), all.x = TRUE)
+  flags <- go_filtered[, c(key, "lfc_score", "lfc_score_null", "padj_null", "null_higher_lfc", "null_lower_p", "keep")]
+  go_drivers <- merge(go_drivers, flags, by = key, all.x = TRUE)
+  go_drivers$peak_class <- sub(".*\\[(.*)\\]$", "\\1", go_drivers$subset_name)
+  go_drivers <- go_drivers[order(go_drivers$comparison, go_drivers$direction, go_drivers$p.adjust, -abs(go_drivers$lfc_cpm)), ]
+  go_drivers_kept <- go_drivers[go_drivers$keep %in% TRUE, ]                   # only terms that survive the null filter
+  write.csv(go_drivers,      file.path(cfg$out_root, "GO_driver_genes.csv"),          row.names = FALSE)   # all significant real terms, with the filter columns
+  write.csv(go_drivers_kept, file.path(cfg$out_root, "GO_driver_genes_filtered.csv"), row.names = FALSE)   # filtered terms only
+  print(table(go_drivers$comparison, go_drivers$direction, go_drivers$keep, dnn = c("comparison", "direction", "keep")))
+  print(head(go_drivers_kept[, c("comparison", "direction", "Description", "gene", "n_peaks", "lfc_cpm", "p_val", "dist")], 20))
+  
+  term_genes <- aggregate(gene ~ comparison + direction + Description + p.adjust, data = go_drivers_kept, FUN = function(g) paste(g, collapse = ", "))
+  print(term_genes[order(term_genes$comparison, term_genes$direction, term_genes$p.adjust), ])
+  recur <- aggregate(Description ~ comparison + direction + gene, data = go_drivers_kept, FUN = length); names(recur)[4] <- "n_terms"
+  print(head(recur[order(-recur$n_terms), ], 20))                              # genes in many surviving terms: check these first
+  
+  if (isTRUE(plot_drivers)) {
+    term_gene_tile <- function(drv, cmp, dir, n_terms = 10, min_terms = 1, max_genes = 40) {
+      x <- drv[drv$comparison == cmp & drv$direction == dir, ]
+      top <- head(unique(x$Description[order(x$p.adjust)]), n_terms); x <- x[x$Description %in% top, ]
+      g <- x[!duplicated(x$gene), c("gene", "lfc_cpm")]; nt <- as.numeric(table(x$gene)[g$gene])
+      g <- g[order(-nt, -abs(g$lfc_cpm)), ]; nt <- table(x$gene)
+      keep_g <- head(g$gene[nt[g$gene] >= min_terms], max_genes); x <- x[x$gene %in% keep_g, ]
+      if (nrow(x) == 0) return(ggplot() + labs(title = paste("No genes:", cmp, dir)) + theme_void())
+      x$Description <- factor(x$Description, levels = rev(top)); x$gene <- factor(x$gene, levels = keep_g)
+      ggplot(x, aes(gene, Description, fill = lfc_cpm)) + geom_tile(colour = "white") +
+        scale_fill_gradient2(low = "steelblue", mid = "grey90", high = "red", midpoint = 0, name = "lfc_cpm\n(top peak)") +
+        labs(x = NULL, y = NULL, title = paste("Genes driving GO terms:", cmp, dir)) +
+        theme_bw() + theme(axis.text.x = element_text(angle = 60, hjust = 1, size = 7))
+    }
+    combos <- unique(go_drivers_kept[, c("subset_name", "comparison", "direction")])
+    tiles <- lapply(seq_len(nrow(combos)), function(i)
+      term_gene_tile(go_drivers_kept[go_drivers_kept$subset_name == combos$subset_name[i], ], combos$comparison[i], combos$direction[i]))
+    fig_drv <- wrap_plots(tiles, ncol = 2); print(fig_drv)
+    ggsave(file.path(cfg$out_root, "GO_driver_genes_tiles.pdf"), fig_drv, width = 14, height = 6 * ceiling(length(tiles) / 2))
+  }
+}
+
+# Biases to keep in mind: the test counts genes, so genes with many peaks or long genes are more often "nearest";
+# using the same universe reduces but does not remove this. GREAT-style tools (rGREAT) model regulatory domains
+# and are a useful cross-check; they are not included here.
+
+# =============================================================================
+# 13. HOMER on the differential peaks (drg)
+# =============================================================================
+# WHICH PEAKS GO IN, AND WHERE THE THRESHOLDS ARE:
+#  HOMER has no peak-selection threshold of its own: it scores whatever file it is given.
+#  - target sets : get_sets(da, pk)$open / $closed with pk = cfg$peak (same rule as sections 9 and 12)
+#  - background  : tested but unselected peaks, matched to each target set on coverage and GC with match_bg()
+#                  (cfg$homer$bg_mult x as many); this is the same background as the R motif test in section 9
+#  - skipped     : target sets with fewer than cfg$homer$min_peaks peaks
+#  - reporting   : HOMER's q-value (Benjamini) < cfg$homer$q_cut, applied when the results are read back in
+cfg$homer <- list(min_peaks = 100, bg_mult = 3, q_cut = 0.05, threads = 4, dir_in = "homer_in", dir_out = "homer_out")
+homer_subsets <- c("all_neurons")     # add "PEP" etc.; HOMER is slow, so keep this short
+dir.create(cfg$homer$dir_in, showWarnings = FALSE)
+
+# files are written in binary mode so that Windows does not add CRLF line endings (they break bash and HOMER)
+write_lf <- function(df, path, ...) {
+  con <- file(path, "wb"); on.exit(close(con))
+  write.table(df, con, sep = "\t", quote = FALSE, row.names = FALSE, col.names = FALSE, eol = "\n", ...)
+}
+write_homer <- function(peaks, path) {                 # HOMER peak format: id, chr, start, end, strand
+  p <- do.call(rbind, strsplit(peaks, "-"))
+  write_lf(data.frame(id = paste0("peak", seq_along(peaks)), chr = p[, 1], start = as.integer(p[, 2]),
+                      end = as.integer(p[, 3]), strand = "+"), path)
+}
+
+export_homer <- function(da, set_id, pk = cfg$peak) {
+  s <- get_sets(da, pk); rows <- list()
+  for (dir in c("open", "closed")) {
+    tgt <- s[[dir]]
+    if (length(tgt) < cfg$homer$min_peaks) { message("  ", set_id, " ", dir, ": ", length(tgt), " peaks, skipped"); next }
+    bg <- match_bg(da, tgt, s$bg, mot, mult = cfg$homer$bg_mult)
+    id <- paste(set_id, dir, sep = "__")
+    write_homer(tgt, file.path(cfg$homer$dir_in, paste0(id, "_target.txt")))
+    write_homer(bg,  file.path(cfg$homer$dir_in, paste0(id, "_bg.txt")))
+    rows[[dir]] <- data.frame(set = id, n_target = length(tgt), n_background = length(bg))
+  }
+  if (length(rows)) do.call(rbind, rows) else NULL
+}
+
+manifest_rows <- list()
+for (nm in homer_subsets) for (cmp in names(results[[nm]]$results)) {
+  r <- results[[nm]]$results[[cmp]]; cl <- gsub(" ", "", cmp)
+  manifest_rows[[length(manifest_rows) + 1]] <- export_homer(r$da_real, paste(nm, cl, "real", sep = "__"))
+  if (!is.null(r$da_null)) manifest_rows[[length(manifest_rows) + 1]] <- export_homer(r$da_null, paste(nm, cl, "null", sep = "__"))
+}
+manifest <- do.call(rbind, manifest_rows)
+manifest
+write.csv(manifest, file.path(cfg$homer$dir_in, "manifest.csv"), row.names = FALSE)
+
+# the shell script that runs HOMER on every exported set (known motifs only; remove -nomotif for de novo, which is much slower)
+sh <- c("#!/bin/bash", "# usage: bash run_homer.sh homer_in homer_out", 'IN=${1:-homer_in}; OUT=${2:-homer_out}', 'mkdir -p "$OUT"',
+        'for f in "$IN"/*_target.txt; do',
+        '  name=$(basename "$f" _target.txt)',
+        paste0('  findMotifsGenome.pl "$f" mm10 "$OUT/$name" -size given -bg "$IN/${name}_bg.txt" -mask -nomotif -p ', cfg$homer$threads,
+               ' > "$OUT/${name}.log" 2>&1'),
+        "done", 'echo DONE')
+con <- file(file.path(cfg$homer$dir_in, "run_homer.sh"), "wb"); writeLines(sh, con, sep = "\n"); close(con)
+
+# ---- in WSL (one time): install HOMER and the mm10 genome ----------------------
+#   conda create -n homer -c conda-forge -c bioconda homer -y && conda activate homer
+#   perl $(find $CONDA_PREFIX -name configureHomer.pl | head -1) -install mm10
+# ---- in WSL (each run): copy to the Linux filesystem, run, copy back ------------
+#   cp -r "/mnt/c/Users/Charles Xu/Documents/DRG multiome/homer_in" ~/homer_in
+#   cd ~ && conda activate homer && bash homer_in/run_homer.sh homer_in homer_out
+#   cp -r ~/homer_out "/mnt/c/Users/Charles Xu/Documents/DRG multiome/"
+#   (-size given keeps the 501 bp windows; -bg is the matched background written above;
+#    see the findMotifsGenome.pl usage for how it treats a supplied background)
+
+# ---- read the results back (run after homer_out is copied back) ------------------
+read_homer_known <- function(dir = cfg$homer$dir_out) {
+  files <- list.files(dir, pattern = "^knownResults.txt$", recursive = TRUE, full.names = TRUE)
+  if (length(files) == 0) stop("No knownResults.txt found in '", dir, "'")
+  do.call(rbind, lapply(files, function(f) {
+    d <- read.delim(f, check.names = FALSE, stringsAsFactors = FALSE)
+    colnames(d)[1:9] <- c("motif", "consensus", "p", "logp", "q", "n_target", "pct_target", "n_bg", "pct_bg")
+    d$pct_target <- as.numeric(sub("%", "", d$pct_target)); d$pct_bg <- as.numeric(sub("%", "", d$pct_bg))
+    d$fold <- d$pct_target / pmax(d$pct_bg, 1e-3)
+    parts <- strsplit(basename(dirname(f)), "__")[[1]]                         # subset__comparison__source__direction
+    d$subset_name <- parts[1]; d$comparison <- parts[2]; d$source <- parts[3]; d$direction <- parts[4]
+    d$name <- sub("/.*", "", d$motif); d
+  }))
+}
+
+# ---- read the HOMER results back, filter motifs against the null, and plot (run after homer_out is copied back) ----
+# A real motif (HOMER q < cfg$homer$q_cut) is DROPPED if the same motif, in the same subset, comparison and direction, shows in the NULL
+#   (a) a higher enrichment (fold = % target / % background), or  (b) a lower p-value (p_col = "logp" = HOMER Log P-value; or "q").
+# null_must_be_sig = TRUE compares only against null motifs that are themselves significant (q < q_cut); FALSE compares against every null motif.
+homer_ready <- dir.exists(cfg$homer$dir_out) && length(list.files(cfg$homer$dir_out, "^knownResults.txt$", recursive = TRUE)) > 0
+if (!homer_ready) {
+  message("No HOMER results in '", cfg$homer$dir_out, "' yet: run section 13 in WSL and copy homer_out back, then rerun from here.")
+} else {
+  homer_res <- read_homer_known()
+  write.csv(homer_res, file.path(cfg$out_root, "HOMER_known_all.csv"), row.names = FALSE)
+  homer_res$pass <- homer_res$q < cfg$homer$q_cut
+  print(aggregate(pass ~ subset_name + comparison + direction + source, data = homer_res, FUN = sum))   # real vs null counts
+  
+  hkey <- c("motif", "subset_name", "comparison", "direction")             # "motif" is the full HOMER entry, unique per motif and dataset
+  homer_filter_null <- function(h, q_cut = cfg$homer$q_cut, p_col = c("logp", "q"), null_must_be_sig = TRUE) {
+    p_col <- match.arg(p_col)
+    real <- h[h$source == "real" & h$q < q_cut, c(hkey, "name", "consensus", "pct_target", "pct_bg", "fold", "q", "logp")]
+    null <- h[h$source == "null", c(hkey, "fold", "q", "logp")]
+    names(null)[names(null) == "fold"] <- "fold_null"; names(null)[names(null) == "q"] <- "q_null"; names(null)[names(null) == "logp"] <- "logp_null"
+    m <- merge(real, null, by = hkey, all.x = TRUE)
+    has_null <- !is.na(m$fold_null) & (!null_must_be_sig | m$q_null < q_cut)
+    p_real <- m[[p_col]]; p_null <- m[[paste0(p_col, "_null")]]
+    m$null_higher_fold <- has_null & m$fold_null > m$fold
+    m$null_lower_p     <- has_null & !is.na(p_null) & p_null < p_real
+    m$keep <- !(m$null_higher_fold | m$null_lower_p)
+    m
+  }
+  
+  homer_filtered <- homer_filter_null(homer_res); homer_filtered$n <- 1
+  print(aggregate(cbind(n, keep, null_higher_fold, null_lower_p) ~ subset_name + comparison + direction, data = homer_filtered, FUN = sum))
+  #   n = real significant motifs, keep = survive, null_higher_fold / null_lower_p = flagged for that reason (flags can overlap)
+  hf_all <- homer_filter_null(homer_res, null_must_be_sig = FALSE)         # the literal version: compare against every null motif
+  message("surviving motifs: ", sum(homer_filtered$keep), " (null must be significant) vs ", sum(hf_all$keep), " (compare against every null motif)")
+  write.csv(homer_filtered, file.path(cfg$out_root, "HOMER_motifs_filtered_vs_null.csv"), row.names = FALSE)
+  
+  homer_dot <- function(hf, n = 8, keep_only = TRUE, order_by = c("p", "fold")) {
+    order_by <- match.arg(order_by)
+    x <- if (keep_only) hf[hf$keep, ] else hf
+    if (nrow(x) == 0) return(ggplot() + labs(title = "No HOMER motifs survive the null filter") + theme_void())
+    x$group  <- paste(x$subset_name, x$comparison, x$direction)
+    x$metric <- if (order_by == "p") -x$logp else x$fold
+    top <- do.call(rbind, lapply(split(x, x$group), function(z) head(z[order(-z$metric), ], n)))
+    top$label  <- factor(top$name, levels = rev(unique(top$name[order(-top$metric)])))
+    top$status <- ifelse(top$keep, "survives null filter", "dropped by null filter")
+    ggplot(top, aes(group, label, size = fold, colour = -log10(pmax(q, 1e-10)), shape = status)) + geom_point() +
+      scale_colour_viridis_c(name = "-log10(q)") +
+      scale_shape_manual(values = c("survives null filter" = 16, "dropped by null filter" = 1), name = NULL) +
+      labs(x = NULL, y = NULL, title = paste0("HOMER known motifs (real) after the null filter; ranked by ", order_by)) +
+      theme_bw() + theme(axis.text.x = element_text(angle = 30, hjust = 1))
+  }
+  print(homer_dot(homer_filtered))
+  ggsave(file.path(cfg$out_root, "HOMER_filtered_dotplot.pdf"), homer_dot(homer_filtered), width = 9, height = 7)
+  # homer_dot(homer_filtered, keep_only = FALSE)       # also show the dropped motifs as open circles
+}
+
+writeLines(capture.output(sessionInfo()), file.path(cfg$out_root, "sessionInfo.txt"))   # package versions for the methods
+# =============================================================================
+# 14. Tornado heatmap: Wound-induced vs. Large Baseline-Matched Unchanged Set
+# =============================================================================
+library(Signac)
+library(GenomicRanges)
+library(Matrix)
+library(EnrichedHeatmap)
+library(ComplexHeatmap)
+library(circlize)
+
+# 1. Define Wound-induced peaks and broaden Unchanged pool to include low-baseline peaks
+set.seed(1)
+persist_peaks   <- persist_tab$peak[persist_tab$status == "persistent (strict)"]
+transient_peaks <- persist_tab$peak[persist_tab$status == "open at 5 dpw only (transient)"]
+wound_peaks     <- c(persist_peaks, transient_peaks)
+
+true_unchanged_5d  <- da5$peak[!is.na(da5$lfc_cpm) & da5$total >= 2 & abs(da5$lfc_cpm) < 0.1 & da5$p_val > 0.3]
+true_unchanged_60d <- da60$peak[!is.na(da60$lfc_cpm) & da60$total >= 2 & abs(da60$lfc_cpm) < 0.1 & da60$p_val > 0.3]
+unchanged_pool     <- setdiff(intersect(true_unchanged_5d, true_unchanged_60d), wound_peaks)
+
+# Reconstruct exact peak list stored in `tornado_3cat_bin_counts.rds`
+orig_u5  <- da5$peak[good(da5, cfg$peak$min_total, cfg$peak$min_pct) & abs(da5$lfc_cpm) < 0.05 & da5$p_val > 0.5]
+orig_u60 <- da60$peak[good(da60, cfg$peak$min_total, cfg$peak$min_pct) & abs(da60$lfc_cpm) < 0.05 & da60$p_val > 0.5]
+orig_unchanged    <- sample(intersect(orig_u5, orig_u60), min(1500, length(intersect(orig_u5, orig_u60))))
+orig_target_peaks <- c(persist_peaks, transient_peaks, orig_unchanged)
+
+# 2. Match `unchanged_pool` to `wound_peaks` by `unwounded` CPM without the min() bottleneck
+cnt_peaks <- GetAssayData(drg, assay = "peaks", layer = "counts")
+uwd_cells <- colnames(drg)[drg$condition == "unwounded"]
+uwd_cpm   <- (Matrix::rowSums(cnt_peaks[, uwd_cells, drop = FALSE]) / sum(drg$frequency_count[uwd_cells])) * 1e6
+
+q_breaks <- unique(quantile(uwd_cpm[wound_peaks], probs = seq(0, 1, length.out = 21), na.rm = TRUE))
+w_bins   <- cut(uwd_cpm[wound_peaks], breaks = q_breaks, include.lowest = TRUE)
+u_bins   <- cut(uwd_cpm[unchanged_pool], breaks = q_breaks, include.lowest = TRUE)
+
+# Target ~2,000 unique peaks without replacement (no global min() bottleneck)
+n_desired    <- 2000
+w_counts     <- table(w_bins)
+scale_factor <- n_desired / length(wound_peaks)
+
+# 1. Tighten 1-to-1 nearest-neighbor matching on `uwd_cpm` (tol = 0.05 CPM)
+set.seed(1)
+w_vals  <- uwd_cpm[wound_peaks]
+u_vals  <- uwd_cpm[unchanged_pool]
+w_order <- sample(seq_along(w_vals))
+avail   <- rep(TRUE, length(u_vals))
+matched_idx <- integer(0)
+
+for (i in head(w_order, 2000)) {
+  diffs <- abs(u_vals - w_vals[i])
+  diffs[!avail] <- Inf
+  best <- which.min(diffs)
+  if (diffs[best] <= 0.05) {
+    matched_idx <- c(matched_idx, best)
+    avail[best] <- FALSE
+  }
+}
+
+matched_unchanged <- unchanged_pool[matched_idx]
+
+# 2. Trim top-end peaks iteratively until mean `uwd_cpm` matches `wound_peaks` within 0.005 CPM
+target_mean <- mean(w_vals)
+while (length(matched_unchanged) > 500 && mean(uwd_cpm[matched_unchanged]) > target_mean + 0.005) {
+  drop_idx <- which.max(uwd_cpm[matched_unchanged])
+  matched_unchanged <- matched_unchanged[-drop_idx]
+}
+
+cat("Wound-induced peaks:", length(wound_peaks), "\n")
+cat("Matched Unchanged:  ", length(matched_unchanged), "\n")
+cat("Mean Unwounded CPM — Wound-induced:", round(mean(uwd_cpm[wound_peaks]), 3),
+    "| Matched Unchanged:", round(mean(uwd_cpm[matched_unchanged]), 3), "\n")
+
+# 3. Clear old cache so Step 3 builds the exact matched matrix cleanly
+new_cache <- file.path(cfg$out_root, "tornado_2cat_large_matched_bin_counts.rds")
+if (file.exists(new_cache)) unlink(new_cache)
+
+# 3. Remove the old 16-peak cache file, reuse `tornado_3cat_bin_counts.rds`, and quantify only new peaks
+DefaultAssay(drg) <- "peaks"
+old_cache <- file.path(cfg$out_root, "tornado_3cat_bin_counts.rds")
+new_cache <- file.path(cfg$out_root, "tornado_2cat_large_matched_bin_counts.rds")
+if (file.exists(new_cache)) unlink(new_cache)
+
+target_peaks <- c(wound_peaks, matched_unchanged)
+
+if (file.exists(old_cache)) {
+  old_counts <- readRDS(old_cache)
+  stopifnot(nrow(old_counts) == length(orig_target_peaks) * 80)
+  
+  already_cached <- intersect(unique(target_peaks), orig_target_peaks)
+  missing_peaks  <- setdiff(unique(target_peaks), orig_target_peaks)
+  message("Reusing ", length(already_cached), " cached peaks; quantifying ", length(missing_peaks), " new peaks...")
+  
+  idx_cached  <- match(already_cached, orig_target_peaks)
+  rows_cached <- unlist(lapply(idx_cached, function(k) ((k - 1) * 80 + 1):(k * 80)), use.names = FALSE)
+  mat_cached  <- old_counts[rows_cached, , drop = FALSE]
+  
+  if (length(missing_peaks) > 0) {
+    centers_new <- resize(StringToGRanges(missing_peaks), width = 1, fix = "center")
+    win_new     <- promoters(centers_new, upstream = 2000, downstream = 2000)
+    tiles_new   <- unlist(tile(win_new, width = 50), use.names = FALSE)
+    mat_new     <- FeatureMatrix(fragments = Fragments(drg[["peaks"]]), features = tiles_new, cells = colnames(drg))
+    all_stored_peaks <- c(already_cached, missing_peaks)
+    all_stored_mat   <- rbind(mat_cached, mat_new)
+  } else {
+    all_stored_peaks <- already_cached
+    all_stored_mat   <- mat_cached
+  }
+  
+  final_idx      <- match(target_peaks, all_stored_peaks)
+  final_rows     <- unlist(lapply(final_idx, function(k) ((k - 1) * 80 + 1):(k * 80)), use.names = FALSE)
+  bin_counts_sub <- all_stored_mat[final_rows, , drop = FALSE]
+  saveRDS(bin_counts_sub, new_cache)
+}
+
+row_groups <- factor(
+  c(rep("Wound-induced", length(wound_peaks)),
+    rep("Unchanged", length(matched_unchanged))),
+  levels = c("Wound-induced", "Unchanged")
+)
+
+# 4. Aggregate by condition, scale by `frequency_count`, and anchor on `Unchanged` centers
+conds     <- c("unwounded", "5d post-wound", "60d control", "60d post-wound")
+cond_labs <- c("Unwounded", "5 dpw", "60d Ctrl", "60 dpw")
+
+raw_mat_list <- setNames(lapply(conds, function(cn) {
+  idx       <- which(drg$condition == cn)
+  tot_frags <- sum(drg$frequency_count[idx])
+  bin_norm  <- (Matrix::rowSums(bin_counts_sub[, idx, drop = FALSE]) / tot_frags) * 1e6
+  matrix(bin_norm, nrow = length(target_peaks), ncol = 80, byrow = TRUE)
+}), cond_labs)
+
+unchanged_idx <- which(row_groups == "Unchanged")
+ref_unchanged <- sapply(raw_mat_list, function(m) mean(m[unchanged_idx, 36:45]))
+size_factors  <- ref_unchanged / median(ref_unchanged)
+
+mat_list <- setNames(lapply(names(raw_mat_list), function(nm) {
+  m <- raw_mat_list[[nm]] / size_factors[[nm]]
+  as.normalizedMatrix(
+    m,
+    k_upstream   = 40,
+    k_downstream = 40,
+    k_target     = 0,
+    extend       = c(2000, 2000),
+    smooth       = TRUE
+  )
+}), cond_labs)
+
+# 5. Color palette and row ordering (Persistent stacked above Transient inside Wound-induced)
+group_cols <- c(
+  "Wound-induced" = "#D7191C",  # Firebrick red
+  "Unchanged"     = "grey65"    # Neutral grey
+)
+
+max_val <- quantile(unlist(mat_list), 0.99, na.rm = TRUE)
+col_fun <- colorRamp2(c(0, max_val * 0.25, max_val * 0.5, max_val), c("white", "grey75", "grey40", "black"))
+
+tier      <- ifelse(row_groups == "Unchanged", 3, ifelse(target_peaks %in% persist_peaks, 1, 2))
+center_5d <- rowMeans(mat_list[["5 dpw"]][, 36:45])
+row_ord   <- order(tier, -center_5d)
+
+prof_ylim <- c(0, max(sapply(mat_list, function(m) {
+  max(sapply(levels(row_groups), function(g) max(colMeans(m[row_groups == g, , drop = FALSE]))))
+})) * 1.15)
+
+# 6. Assemble EnrichedHeatmap cleanly
+graphics.off()
+if (exists("ht_list")) rm(ht_list)
+
+ht_list <- Heatmap(
+  row_groups,
+  name                 = "Peak Class",
+  col                  = group_cols,
+  width                = unit(4, "mm"),
+  show_row_names       = FALSE,
+  show_column_names    = FALSE,
+  show_heatmap_legend  = TRUE,
+  heatmap_legend_param = list(
+    title     = "Peak Class",
+    direction = "horizontal"
+  )
+)
+
+for (nm in names(mat_list)) {
+  ht_list <- ht_list + EnrichedHeatmap(
+    mat_list[[nm]],
+    name                 = nm,
+    col                  = col_fun,
+    column_title         = nm,
+    row_order            = row_ord,
+    use_raster           = TRUE,
+    raster_quality       = 2,
+    axis_name            = c("-2", "0", "2"),
+    axis_name_gp         = gpar(fontsize = 9),
+    show_heatmap_legend  = (nm == tail(names(mat_list), 1)),
+    heatmap_legend_param = list(
+      title     = "Normalized signal (CPM)",
+      direction = "horizontal",
+      at        = round(seq(0, max_val, length.out = 5), 2)
+    ),
+    top_annotation = HeatmapAnnotation(
+      lines = anno_enriched(
+        gp         = gpar(col = group_cols, lwd = 2),
+        ylim       = prof_ylim,
+        axis_param = list(side = "left", facing = "inside", gp = gpar(fontsize = 7))
+      ),
+      height = unit(2.5, "cm")
+    )
+  )
+}
+
+# 7. Draw to screen and save to PDF
+draw(
+  ht_list,
+  row_split             = row_groups,
+  row_title_gp          = gpar(fontsize = 10, fontface = "bold"),
+  column_title          = "Distance from peak center (Kb)",
+  column_title_side     = "bottom",
+  heatmap_legend_side   = "bottom",
+  merge_legends         = TRUE,
+  gap                   = unit(3, "mm")
+)
+
+out_pdf <- file.path(cfg$out_root, "scATAC_tornado_2cat_large_matched.pdf")
+pdf(out_pdf, width = 9, height = 7.5)
+draw(
+  ht_list,
+  row_split             = row_groups,
+  row_title_gp          = gpar(fontsize = 10, fontface = "bold"),
+  column_title          = "Distance from peak center (Kb)",
+  column_title_side     = "bottom",
+  heatmap_legend_side   = "bottom",
+  merge_legends         = TRUE,
+  gap                   = unit(3, "mm")
+)
+dev.off()
+
+#15 Different types of peaks and their distribution
+
+# 1. Compute unthinned Wald statistic (log2FC / SEM) across BOTH `wound_peaks` and `matched_unchanged`
+all_eval_peaks <- unique(c(wound_peaks, matched_unchanged))
+cnt_eval  <- GetAssayData(drg, assay = "peaks", layer = "counts")[all_eval_peaks, , drop = FALSE]
+depth_all <- Matrix::colSums(GetAssayData(drg, assay = "peaks", layer = "counts"))
+
+idx_60d  <- which(drg$condition == "60d post-wound")
+idx_ctrl <- which(drg$condition == "60d control")
+
+norm_60d  <- log2(t(t(cnt_eval[, idx_60d,  drop = FALSE]) / depth_all[idx_60d])  * 1e6 + 1)
+norm_ctrl <- log2(t(t(cnt_eval[, idx_ctrl, drop = FALSE]) / depth_all[idx_ctrl]) * 1e6 + 1)
+
+m1 <- Matrix::rowMeans(norm_60d)
+m2 <- Matrix::rowMeans(norm_ctrl)
+v1 <- Matrix::rowMeans(norm_60d^2)  - m1^2
+v2 <- Matrix::rowMeans(norm_ctrl^2) - m2^2
+
+lfc_raw  <- m1 - m2
+sem_raw  <- sqrt(v1 / length(idx_60d) + v2 / length(idx_ctrl) + 1e-6)
+wald_raw <- lfc_raw / sem_raw
+
+# 2. Center at zero using the median shift of `matched_unchanged` peaks
+baseline_shift <- median(wald_raw[matched_unchanged], na.rm = TRUE)
+lfc_shift      <- median(lfc_raw[matched_unchanged], na.rm = TRUE)
+cat("Empirical depth shift subtracted from Wald scores:", round(baseline_shift, 3), "\n")
+
+df_elbow <- data.frame(
+  peak     = wound_peaks,
+  lfc_60d  = lfc_raw[wound_peaks] - lfc_shift,
+  wald_60d = wald_raw[wound_peaks] - baseline_shift,
+  stringsAsFactors = FALSE
+)
+
+# 3. Set symmetric Wald thresholds (e.g., ±1.645 for one-sided p < 0.05, or ±1.96 for two-sided p < 0.05)
+z_upper <-  1.645
+z_lower <- -1.645
+
+df_elbow$category <- "Resolved"
+df_elbow$category[df_elbow$wald_60d > z_upper] <- "Memory"
+df_elbow$category[df_elbow$wald_60d < z_lower] <- "Suppressed"
+df_elbow$category <- factor(df_elbow$category, levels = c("Memory", "Resolved", "Suppressed", "Unchanged"))
+
+df_elbow <- df_elbow[order(df_elbow$wald_60d), ]
+df_elbow$rank <- seq_len(nrow(df_elbow))
+
+n_mem <- sum(df_elbow$category == "Memory")
+n_res <- sum(df_elbow$category == "Resolved")
+n_sup <- sum(df_elbow$category == "Suppressed")
+cat(sprintf("Centered classification -> Memory: %d | Resolved: %d | Suppressed: %d\n", n_mem, n_res, n_sup))
+
+# 4. Left Panel: Centered Continuous Elbow Plot (no panel letters)
+pal <- c("Memory" = "#7F0000", "Resolved" = "black", "Suppressed" = "#386CB0", "Unchanged" = "grey60")
+
+p_elbow <- ggplot(df_elbow, aes(x = rank / 1000, y = wald_60d, color = category)) +
+  geom_point(size = 1.1) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey75", linewidth = 0.4) +
+  geom_hline(yintercept = c(z_lower, z_upper), color = "#B2182B", linewidth = 0.6) +
+  annotate("text", x = nrow(df_elbow) * 0.45 / 1000, y = max(df_elbow$wald_60d) * 0.80,
+           label = sprintf("memory\n(%d domains)", n_mem), color = "#7F0000", size = 3.8, fontface = "bold") +
+  annotate("text", x = nrow(df_elbow) * 0.22 / 1000, y = (z_upper + z_lower) / 2 + 0.45,
+           label = sprintf("resolved\n(%d domains)", n_res), color = "black", size = 3.6) +
+  annotate("text", x = nrow(df_elbow) * 0.55 / 1000, y = min(df_elbow$wald_60d) * 0.78,
+           label = sprintf("suppressed\n(%d domains)", n_sup), color = "#386CB0", size = 3.8, fontface = "bold") +
+  scale_color_manual(values = pal, guide = "none") +
+  labs(
+    x = expression("Peak rank (" %*% 10^3 * ")"),
+    y = "Centered Log2 60d / Ctrl / SEM"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.7)
+  )
+
+# 5. Right Panel: Log2 ratio profile curves across -2 kb to +2 kb at 5 dpw and 60 dpw
+peak_cat <- setNames(rep("Unchanged", length(target_peaks)), target_peaks)
+peak_cat[df_elbow$peak] <- as.character(df_elbow$category)
+peak_cat <- factor(peak_cat, levels = c("Memory", "Resolved", "Suppressed", "Unchanged"))
+
+eps <- 0.05
+lfc_mat_5d  <- log2((as.matrix(mat_list[["5 dpw"]]) + eps) / (as.matrix(mat_list[["Unwounded"]]) + eps))
+lfc_mat_60d <- log2((as.matrix(mat_list[["60 dpw"]]) + eps) / (as.matrix(mat_list[["60d Ctrl"]]) + eps))
+dist_kb     <- seq(-1.975, 1.975, length.out = 80)
+
+make_prof_df <- function(lfc_mat, time_label) {
+  do.call(rbind, lapply(levels(peak_cat), function(cat_name) {
+    idx <- which(peak_cat == cat_name)
+    if (length(idx) == 0) return(NULL)
+    data.frame(
+      dist_kb   = dist_kb,
+      log2_rat  = colMeans(lfc_mat[idx, , drop = FALSE], na.rm = TRUE),
+      category  = factor(cat_name, levels = levels(peak_cat)),
+      timepoint = time_label
+    )
+  }))
+}
+
+prof_df <- rbind(make_prof_df(lfc_mat_5d, "5 dpw"), make_prof_df(lfc_mat_60d, "60 dpw"))
+prof_df$timepoint <- factor(prof_df$timepoint, levels = c("5 dpw", "60 dpw"))
+
+p_profiles <- ggplot(prof_df, aes(x = dist_kb, y = log2_rat, color = category)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey75", linewidth = 0.4) +
+  geom_line(linewidth = 0.95) +
+  facet_wrap(~ timepoint, nrow = 1) +
+  scale_x_continuous(breaks = c(-2, 0, 2), labels = c("-2", "0", "2"), expand = c(0.02, 0.02)) +
+  scale_color_manual(values = pal, name = NULL) +
+  labs(
+    x = "Distance from peak center (Kb)",
+    y = "Log2 (Wound / Ctrl)"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    strip.background  = element_blank(),
+    strip.text        = element_text(size = 12),
+    panel.border      = element_rect(color = "black", fill = NA, linewidth = 0.7),
+    legend.position   = c(0.86, 0.80),
+    legend.background = element_blank(),
+    legend.key        = element_blank(),
+    legend.text       = element_text(size = 10)
+  )
+
+# 6. Combine and save cleanly
+combined_fig <- (p_elbow | p_profiles) +
+  plot_layout(widths = c(1.05, 1.35)) +
+  plot_annotation(
+    title = "Resolution leaves key domains with retained or reduced accessibility",
+    theme = theme(plot.title = element_text(hjust = 0.5, size = 13))
+  )
+
+print(combined_fig)
+
+out_pdf <- file.path(cfg$out_root, "scATAC_elbow_and_log2_profiles_centered.pdf")
+ggsave(out_pdf, combined_fig, width = 9.5, height = 4.2)
+message("Saved centered figure to: ", out_pdf)
