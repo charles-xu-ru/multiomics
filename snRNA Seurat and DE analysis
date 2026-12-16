@@ -1,0 +1,453 @@
+# install.packages("remotes")
+remotes::install_github("cellgeni/schard")
+install.packages("ggrepel")
+rm(list=ls())
+library(Seurat)
+library(rhdf5)
+library(dplyr)
+library(reticulate)
+library(ggplot2)
+library(schard)
+library(ggrepel)
+library(patchwork)
+
+setwd("C:/Users/Charles Xu/Documents/DRG multiome")
+
+seurat_obj <- schard::h5ad2seurat("charles_multiome_filtered_data.h5ad", layers = c(counts = "raw"))
+
+VlnPlot(seurat_obj, features = c("nCount_RNA", "nFeature_RNA","percent_mito"), pt.size = 0, group.by = "condition")
+
+plot1 <- FeatureScatter(seurat_obj, feature1 = "nCount_RNA", feature2 = "percent_mito", group.by = "condition")
+plot2 <- FeatureScatter(seurat_obj, feature1 = "nCount_RNA", feature2 = "nFeature_RNA", group.by = "condition")
+plot1 + plot2
+
+seurat_obj <- subset(seurat_obj, subset = nFeature_RNA > 100 & nFeature_RNA < 9000 & percent_mito < 0.15)
+
+options(future.globals.maxSize = 2000 * 1024^2)  # 2000 MiB = ~2 GB
+seurat_obj <- SCTransform(seurat_obj, vars.to.regress = "percent_mito", variable.features.n = 2000, verbose = FALSE)
+
+# Identify the 10 most highly variable genes
+top10 <- head(VariableFeatures(seurat_obj), 10)
+
+set.seed(1001)
+seurat_obj <- RunPCA(seurat_obj, assay = "SCT")
+ElbowPlot(seurat_obj)
+
+library(dplyr)
+# Determine percent of variation associated with each PC
+pct <- seurat_obj[["pca"]]@stdev/sum(seurat_obj[["pca"]]@stdev) * 100
+# Calculate cumulative percents for each PC
+cumu <- cumsum(pct)
+# Determine which PC exhibits cumulative percent greater than 90% and %
+# variation associated with the PC as less than 5
+co1 <- which(cumu > 90 & pct < 5)[1]
+# Determine the difference between variation of PC and subsequent PC, last
+# point where change of % of variation is more than 0.1%.
+co2 <- sort(which((pct[1:length(pct) - 1] - pct[2:length(pct)]) > 0.05), decreasing = T)[1] +
+  1
+pc <- min(co1, co2)
+pc
+
+reticulate::py_config()
+reticulate::py_install("leidenalg")
+install.packages('leidenbase')
+seurat_obj <- FindNeighbors(seurat_obj, dims = 1:36, reduction = "pca")
+seurat_obj <- FindClusters(seurat_obj, resolution = 0.5, algorithm = 4)
+seurat_obj <- RunUMAP(seurat_obj, dims = 1:36,  n.neighbors = 25, min.dist = 0.25, spread = 1.5, reduction = "pca")
+
+DimPlot(seurat_obj, group.by = "seurat_clusters", label = TRUE, label.size = 8, pt.size = 0.5) + NoLegend()
+
+DimPlot(seurat_obj, group.by = "cell_type", label = TRUE, label.size = 3, pt.size = 0.5)+ NoLegend()
+
+
+DimPlot(seurat_obj, group.by = "cell_type", split.by = "condition", label = TRUE, label.size = 5, pt.size = 0.5) + NoLegend()
+
+FeaturePlot(seurat_obj, features = c("RBFOX3","NEFH","TH","CALCA","MRGPRD","SST","SLIT2","TRPM8"), pt.size = 0.5,  order = TRUE, cols = c("lightgrey", "red"))
+FeaturePlot(seurat_obj, features = c("RBFOX3","TUBB3","NEFH","TH"), pt.size = 0.5,  order = TRUE, cols = c("lightgrey", "red"))
+FeaturePlot(seurat_obj, features = c("ATF3","SOX11","CALCA","ARG1"), split.by = "condition", pt.size = 0.5, order = TRUE)
+
+FeaturePlot(seurat_obj, features = c("ATF3","NTRK1","CALCA"), split.by = "condition", pt.size = 0.5, order = TRUE)
+
+FeaturePlot(seurat_obj, features = "nFeature_RNA")
+FeaturePlot(seurat_obj, features = c("PECAM1","PTHLH","SST","PVALB","CLDN1"), pt.size = 0.5,  order = TRUE, cols = c("lightgrey", "red"))
+FeaturePlot(seurat_obj, features = c("PRPH","SOX10","AVIL","PIRT","PLP1"), pt.size = 0.5,  order = TRUE, cols = c("lightgrey", "red"))
+FeaturePlot(seurat_obj, features = c("ATF3"), split.by = "condition", pt.size = 0.5,  order = TRUE, cols = c("lightgrey", "red"))
+
+FeaturePlot(seurat_obj, features = c("NOS1"), pt.size = 0.5,  order = TRUE, cols = c("lightgrey", "red"))
+
+seurat_obj <- PrepSCTFindMarkers(seurat_obj)
+markers <- FindAllMarkers(seurat_obj, only.pos = TRUE, min.pct = 0.2, logfc.threshold = 0.5)
+head(markers)
+
+top_genes <- markers %>%
+  group_by(cluster) %>%
+  slice_max(n = 20, order_by = avg_log2FC)
+write.csv(top_genes, file = "DRG multiome RNA markers.csv", row.names = FALSE)
+
+saveRDS(seurat_obj, file = "DRG wound memory RNA.rds")
+
+seurat_obj <- readRDS("DRG wound memory RNA.rds")
+
+# 1. Define the cluster -> cell type mapping
+cluster_annotations <- c(
+  "1"  = "Perineurial-like fibroblasts",
+  "2"  = "Satellite glial cells",
+  "3"  = "Perineurial cells (Hh-responsive)",
+  "4"  = "NEFH CGRP neurons",
+  "5"  = "Epineurial/adventitial fibroblasts (Pi16+)",
+  "6"  = "C-LTMR",
+  "7"  = "Endoneurial fibroblasts",
+  "8"  = "Macrophages",
+  "9"  = "Barrier/stromal cells (transporter-rich)",
+  "10" = "Myelinating Schwann cells",
+  "11" = "NP1 non-peptidergic nociceptors",
+  "12" = "Endothelial cells",
+  "13" = "Peptidergic nociceptors (PEP)",
+  "14" = "Spinal cord neuron (Grm1/Grm5+)",
+  "15" = "Abeta-LTMR-like (Pou6f2+)",
+  "16" = "Proprioceptor",
+  "17" = "Meningeal/arachnoid-like fibroblasts",
+  "18" = "TRPM8 cold-sensing neurons",
+  "19" = "NP3 itch neurons (Sst+)",
+  "20" = "Adipocytes",
+  "21" = "Osteoblast/bone-lineage cells",
+  "22" = "Injured/regenerating neurons (Atf3+)",
+  "23" = "Abeta-like (Asic3+)",
+  "24" = "Vascular smooth muscle/pericytes",
+  "25" = "Skeletal muscle"
+)
+
+# 2. Check your current cluster identity column name
+# (usually "seurat_clusters" or "RNA_snn_res.X")
+head(seurat_obj@meta.data)
+
+# 3. Make sure the cluster column is character-matched to the names above
+Idents(seurat_obj) <- seurat_obj$seurat_clusters   # adjust column name if different
+
+# 4. Add a new metadata column with the annotated labels
+seurat_obj$cell_type <- unname(cluster_annotations[as.character(seurat_obj$seurat_clusters)])
+
+# 5. (Optional) Also set annotated labels as the active identity for plotting
+Idents(seurat_obj) <- seurat_obj$cell_type
+
+# 6. Sanity check — make sure every cluster got mapped (no NAs)
+table(seurat_obj$cell_type, useNA = "ifany")
+
+#set idents back to clusters
+Idents(seurat_obj) <- seurat_obj$cell_type
+levels(Idents(seurat_obj)) 
+
+# Subset to clusters
+drg_RNA <- subset(seurat_obj, subset = cell_type %in% c("Injured/regenerating neurons (Atf3+)", "NP1 non-peptidergic nociceptors",
+                                        "NP3 itch neurons (Sst+)", "Peptidergic nociceptors (PEP)", "C-LTMR",
+                                        "Abeta-like (Asic3+)", "Abeta-LTMR-like (Pou6f2+)",
+                                        "NEFH CGRP neurons", "TRPM8 cold-sensing neurons"))
+
+
+
+# Verify it worked
+table(Idents(drg_RNA))
+
+Idents(drg_RNA) <- drg_RNA$condition
+levels(Idents(drg_RNA))  # confirm exact condition labels
+
+de_results <- FindMarkers(
+  drg_RNA,
+  ident.1 = "5d post-wound",
+  ident.2 = "unwounded",
+  test.use = "MAST",
+  latent.vars = "nCount_RNA",
+  logfc.threshold = 0.25,
+  min.pct = 0.05
+)
+
+genes_to_label <- c("ATF3","ITGA7","SOX11","SEMA6A","SEZ6L","MAP7D1","RHOQ","SERPINB1A","GADD45A","SCPEP1","VGF","PTEN") # <-- Replace with your exact gene names
+
+de_results$fdr <- p.adjust(de_results$p_val, method = "BH")
+de_results$gene <- rownames(de_results)
+cat("gene column length:", length(de_results$gene), "\n")
+head(de_results$gene)
+de_results$label_name <- ifelse(
+  de_results$gene %in% genes_to_label,
+  de_results$gene,
+  NA
+)
+
+de_results$is_significant <- ifelse(de_results$fdr < 0.05, "FDR < 0.05", "Not Significant")
+
+# 1. Generate the surrogate MA Plot
+ggplot(de_results, aes(x = (pct.1+pct.2)/2, y = avg_log2FC, color = is_significant)) +
+  geom_point(alpha = 0.6, size = 1.5) +
+  scale_color_manual(values = c("FDR < 0.05" = "red", "Not Significant" = "darkgrey")) +
+  theme_minimal() +
+  labs(
+    title = "MA Plot (MAST Results)",
+    x = "Mean Expression Proxy (pct avg)",
+    y = "Log2 Fold Change",
+    color = "Significance"
+  ) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "black", alpha = 0.5) +
+  geom_text_repel(
+    aes(label = label_name),
+    color = "black",            # Labels will be written in black text
+    size = 4,                   # Text size
+    box.padding = 0.5,          # Space around the text box
+    point.padding = 0.3,        # Space between point and text
+    max.overlaps = Inf,         # Ensures your specified genes always get labeled
+    fontface = "italic"         # Standard italic formatting for gene symbols
+  ) 
+
+# 2. Generate the classic MA plot
+avg_exp <- AverageExpression(drg_RNA, assays = "RNA", group.by = "condition")
+combined_avg <- data.frame(
+  gene = rownames(avg_exp$RNA),
+  mean_expression = (avg_exp$RNA[, "g5d post-wound"] + avg_exp$RNA[, "unwounded"]) / 2
+)
+de_results$gene <- rownames(de_results)
+de_results <- inner_join(de_results, combined_avg, by = "gene")
+de_results$is_significant <- ifelse(de_results$fdr < 0.05, "FDR < 0.05", "Not Significant")
+
+ggplot(de_results, aes(x = mean_expression, y = avg_log2FC, color = is_significant)) +
+  geom_point(alpha = 0.6, size = 1.2) +
+  scale_x_log10(limits = c(0.01, NA)) + 
+  scale_color_manual(values = c("FDR < 0.05" = "red", "Not Significant" = "darkgrey")) +
+  theme_minimal() +
+  labs(
+    title = "MA Plot: 5d post-wound vs unwounded", # <-- Notice this is inside labs() and ends with a comma
+    x = "Mean Expression (Log10 Scale)",
+    y = "Log2 Fold Change",
+    color = "Significance"
+  ) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "black", alpha = 0.5) +
+  geom_text_repel(
+    aes(label = label_name),
+    color = "black",            # Labels will be written in black text
+    size = 4,                   # Text size
+    box.padding = 0.5,          # Space around the text box
+    point.padding = 0.3,        # Space between point and text
+    max.overlaps = Inf,         # Ensures your specified genes always get labeled
+    fontface = "italic"         # Standard italic formatting for gene symbols
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold")
+  )
+
+de_results <- de_results[order(de_results$p_val_adj), ]
+head(de_results, 20)
+de_results <- subset(de_results, p_val_adj < 0.05)
+write.csv(de_results, "5dpw injured neurons.csv")
+
+de_results2 <- FindMarkers(
+  drg_RNA,
+  ident.1 = "60d post-wound",
+  ident.2 = "60d control",
+  test.use = "MAST",
+  latent.vars = "nCount_RNA",
+  logfc.threshold = 0.25,
+  min.pct = 0.05
+)
+
+de_results2$fdr <- p.adjust(de_results2$p_val, method = "BH")
+de_results2$gene <- rownames(de_results2)
+cat("gene column length:", length(de_results2$gene), "\n")
+head(de_results2$gene)
+de_results2$label_name <- ifelse(
+  de_results2$gene %in% genes_to_label,
+  de_results2$gene,
+  NA)
+
+de_results2$is_significant <- ifelse(de_results2$fdr < 0.05, "FDR < 0.05", "Not Significant")
+
+#1 Generate the surrogate MA Plot
+ggplot(de_results2, aes(x = (pct.1+pct.2)/2, y = avg_log2FC, color = is_significant)) +
+  geom_point(alpha = 0.6, size = 1.5) +
+  scale_color_manual(values = c("FDR < 0.05" = "red", "Not Significant" = "darkgrey")) +
+  theme_minimal() +
+  labs(
+    title = "MA Plot (MAST Results)",
+    x = "Mean Expression Proxy (pct avg)",
+    y = "Log2 Fold Change",
+    color = "Significance"
+  ) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "black", alpha = 0.5)
+
+# 2. Generate the classic MA plot
+avg_exp <- AverageExpression(drg, assays = "RNA", group.by = "condition")
+combined_avg <- data.frame(
+  gene = rownames(avg_exp$RNA),
+  mean_expression = (avg_exp$RNA[, "g60d post-wound"] + avg_exp$RNA[, "g60d control"]) / 2
+)
+de_results2$gene <- rownames(de_results2)
+de_results2 <- inner_join(de_results2, combined_avg, by = "gene")
+de_results2$is_significant <- ifelse(de_results2$fdr < 0.05, "FDR < 0.05", "Not Significant")
+
+ggplot(de_results2, aes(x = mean_expression, y = avg_log2FC, color = is_significant)) +
+  geom_point(alpha = 0.6, size = 1.2) +
+  scale_x_log10(limits = c(0.01, NA)) + 
+  scale_color_manual(values = c("FDR < 0.05" = "red", "Not Significant" = "darkgrey")) +
+  theme_minimal() +
+  labs(
+    title = "MA Plot: 60d post-wound vs 60d control", # <-- Notice this is inside labs() and ends with a comma
+    x = "Mean Expression (Log10 Scale)",
+    y = "Log2 Fold Change",
+    color = "Significance"
+  ) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "black", alpha = 0.5) +
+  geom_text_repel(
+    aes(label = label_name),
+    color = "black",            # Labels will be written in black text
+    size = 4,                   # Text size
+    box.padding = 0.5,          # Space around the text box
+    point.padding = 0.3,        # Space between point and text
+    max.overlaps = Inf,         # Ensures your specified genes always get labeled
+    fontface = "italic"         # Standard italic formatting for gene symbols
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold")
+  )
+
+de_results2 <- de_results2[order(de_results2$p_val_adj), ]
+head(de_results2, 20)
+de_results2 <- subset(de_results2, fdr < 0.05)
+write.csv(de_results2, "60dpw injured neurons.csv")
+saveRDS(seurat_obj, file = "DRG wound memory RNA.rds")
+seurat_obj
+
+### Differential analysis for any subset####
+
+Assays <- SeuratObject::Assays
+
+# Print available cell types to copy-paste exact names
+print(sort(unique(as.character(seurat_obj$cell_type))))
+
+# 1. Shared MA plot builder (supports both "classic" and "surrogate" x-axes)
+build_ma_plot <- function(de, x_col, x_lab, title, sig_label) {
+  ggplot(de, aes(x = .data[[x_col]], y = avg_log2FC, color = is_significant)) +
+    geom_point(data = subset(de, is_significant == "Not Significant"), alpha = 0.5, size = 1.1) +
+    geom_point(data = subset(de, is_significant == sig_label), alpha = 0.85, size = 1.4) +
+    scale_color_manual(values = setNames(c("firebrick", "grey70"), c(sig_label, "Not Significant"))) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "black", alpha = 0.5) +
+    geom_text_repel(
+      aes(label = label_name),
+      color = "black", size = 3.6, box.padding = 0.45, point.padding = 0.25,
+      max.overlaps = Inf, fontface = "italic", na.rm = TRUE
+    ) +
+    labs(title = title, x = x_lab, y = "Log2 Fold Change", color = "Significance") +
+    theme_classic(base_size = 12) +
+    theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+}
+
+# 2. Core differential expression + dual MA plot + CSV export helper
+run_de_comparison <- function(obj, subset_label, ident.1, ident.2, out_dir,
+                              genes_label = character(0), n_top_label = 12,
+                              fdr_cutoff = 0.05, min_cells = 3) {
+  cond_counts <- table(as.character(Idents(obj)))
+  if (!all(c(ident.1, ident.2) %in% names(cond_counts)) || any(cond_counts[c(ident.1, ident.2)] < min_cells)) {
+    message(sprintf("[%s] Skipping %s vs %s (< %d cells).", subset_label, ident.1, ident.2, min_cells))
+    return(NULL)
+  }
+  
+  de <- FindMarkers(
+    object = obj, assay = "RNA", ident.1 = ident.1, ident.2 = ident.2,
+    test.use = "MAST", latent.vars = "nCount_RNA", logfc.threshold = 0.25, min.pct = 0.05
+  )
+  
+  de$gene           <- rownames(de)
+  de$fdr            <- p.adjust(de$p_val, method = "BH")
+  de$pct_avg        <- (de$pct.1 + de$pct.2) / 2
+  sig_label         <- paste0("FDR < ", fdr_cutoff)
+  de$is_significant <- ifelse(de$fdr < fdr_cutoff, sig_label, "Not Significant")
+  
+  # Merge condition-averaged expression (handles Seurat v5 "g" prefix safely)
+  avg_exp <- AverageExpression(obj, assays = "RNA", group.by = "condition")$RNA
+  get_col <- function(cond) if (paste0("g", cond) %in% colnames(avg_exp)) paste0("g", cond) else cond
+  combined_avg <- data.frame(
+    gene = rownames(avg_exp),
+    mean_expression = (avg_exp[, get_col(ident.1)] + avg_exp[, get_col(ident.2)]) / 2,
+    stringsAsFactors = FALSE
+  )
+  
+  de <- inner_join(de, combined_avg, by = "gene")
+  de <- de[order(de$fdr, de$p_val), ]
+  
+  # Label top significant named genes + any custom genes
+  sig_named     <- de$gene[de$fdr < fdr_cutoff & !grepl("^Gm[0-9]|Rik$", de$gene, ignore.case = TRUE)]
+  all_to_label  <- unique(c(head(sig_named, n_top_label), genes_label))
+  de$label_name <- ifelse(toupper(de$gene) %in% toupper(all_to_label), de$gene, NA)
+  
+  # Build both Classic and Surrogate MA plots
+  p_classic <- build_ma_plot(
+    de, "mean_expression", "Mean Expression (Log10 Scale)",
+    paste0(subset_label, ": ", ident.1, " vs ", ident.2), sig_label
+  ) + scale_x_log10(limits = c(0.01, NA))
+  
+  p_surrogate <- build_ma_plot(
+    de, "pct_avg", "Mean Expression Proxy ((pct.1 + pct.2) / 2)",
+    paste0(subset_label, " Surrogate: ", ident.1, " vs ", ident.2), sig_label
+  )
+  
+  # Export full and significant tables to CSV
+  prefix <- file.path(out_dir, paste0(gsub("[^A-Za-z0-9]+", "_", subset_label), "_",
+                                      gsub("[^A-Za-z0-9]+", "_", ident.1)))
+  de_sig <- subset(de, fdr < fdr_cutoff)
+  write.csv(de,     paste0(prefix, "_ALL_DE.csv"), row.names = FALSE)
+  write.csv(de_sig, paste0(prefix, "_SIG_DE.csv"), row.names = FALSE)
+  message(sprintf("[%s] %s vs %s: %d DEGs (FDR < %.2f)", subset_label, ident.1, ident.2, nrow(de_sig), fdr_cutoff))
+  
+  list(all_de = de, sig_de = de_sig, plot_classic = p_classic, plot_surrogate = p_surrogate)
+}
+
+# 3. Master wrapper for any cell subset
+analyze_cell_subset <- function(obj, subset_name, cell_types, out_dir = "RNA_DE_results",
+                                genes_label = character(0), n_top_label = 12, fdr_cutoff = 0.05) {
+  missing_types <- setdiff(cell_types, unique(as.character(obj$cell_type)))
+  if (length(missing_types) > 0) stop("Missing cell_types: ", paste(missing_types, collapse = ", "))
+  
+  dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+  sub_obj <- subset(obj, cells = colnames(obj)[as.character(obj$cell_type) %in% cell_types])
+  if ("RNA" %in% SeuratObject::Assays(sub_obj) && inherits(sub_obj[["RNA"]], "Assay5")) {
+    sub_obj <- JoinLayers(sub_obj, assay = "RNA")
+  }
+  Idents(sub_obj) <- "condition"
+  
+  message("\n=== Analyzing: ", subset_name, " (", ncol(sub_obj), " nuclei) ===")
+  print(table(sub_obj$cell_type, sub_obj$condition))
+  
+  res_5d  <- run_de_comparison(sub_obj, subset_name, "5d post-wound", "unwounded",
+                               out_dir, genes_label, n_top_label, fdr_cutoff)
+  res_60d <- run_de_comparison(sub_obj, subset_name, "60d post-wound", "60d control",
+                               out_dir, genes_label, n_top_label, fdr_cutoff)
+  
+  # Save combined PDFs for both Classic and Surrogate MA plots
+  clean_sub <- gsub("[^A-Za-z0-9]+", "_", subset_name)
+  for (ptype in c("plot_classic", "plot_surrogate")) {
+    plots <- Filter(Negate(is.null), list(res_5d[[ptype]], res_60d[[ptype]]))
+    if (length(plots) > 0) {
+      combined <- wrap_plots(plots, ncol = length(plots)) + plot_layout(guides = "collect")
+      suffix   <- if (ptype == "plot_classic") "_Classic_MA.pdf" else "_Surrogate_MA.pdf"
+      ggsave(file.path(out_dir, paste0(clean_sub, suffix)), combined, width = 6 * length(plots), height = 5)
+      print(combined)
+    }
+  }
+  
+  list(subset_obj = sub_obj, res_5d = res_5d, res_60d = res_60d)
+}
+
+# =============================================================================
+# 4. RUN ANALYSIS (Edit only `target_name` and `target_types` to switch subsets)
+# =============================================================================
+if (!exists("genes_to_label")) genes_to_label <- character(0)
+
+target_name  <- "Myelinating Schwann cells"
+target_types <- c("Myelinating Schwann cells")
+
+out <- analyze_cell_subset(
+  obj         = seurat_obj,
+  subset_name = target_name,
+  cell_types  = target_types,
+  out_dir     = "RNA_DE_results",
+  genes_label = genes_to_label
+)
+
+head(out$res_5d$sig_de, 20)
+head(out$res_60d$sig_de, 20)
