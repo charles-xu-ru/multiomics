@@ -101,7 +101,7 @@ saveRDS(seurat_obj, file = "DRG wound memory RNA.rds")
 
 seurat_obj <- readRDS("DRG wound memory RNA.rds")
 
-# 1. Define the cluster -> cell type mapping
+# 1. Define the subcluster -> cell type mapping
 cluster_annotations <- c(
   "1"  = "Perineurial-like fibroblasts",
   "2"  = "Satellite glial cells",
@@ -115,7 +115,8 @@ cluster_annotations <- c(
   "10" = "Myelinating Schwann cells",
   "11" = "NP1 non-peptidergic nociceptors",
   "12" = "Endothelial cells",
-  "13" = "Peptidergic nociceptors (PEP)",
+  "13_1" = "Peptidergic nociceptors (PEP)",
+  "13_2" = "CGRP-γ",
   "14" = "Spinal cord neuron (Grm1/Grm5+)",
   "15" = "Abeta-LTMR-like (Pou6f2+)",
   "16" = "Proprioceptor",
@@ -135,10 +136,10 @@ cluster_annotations <- c(
 head(seurat_obj@meta.data)
 
 # 3. Make sure the cluster column is character-matched to the names above
-Idents(seurat_obj) <- seurat_obj$seurat_clusters   # adjust column name if different
+Idents(seurat_obj) <- seurat_obj$sub_clusters   # adjust column name if different
 
 # 4. Add a new metadata column with the annotated labels
-seurat_obj$cell_type <- unname(cluster_annotations[as.character(seurat_obj$seurat_clusters)])
+seurat_obj$cell_type <- unname(cluster_annotations[as.character(seurat_obj$sub_clusters)])
 
 # 5. (Optional) Also set annotated labels as the active identity for plotting
 Idents(seurat_obj) <- seurat_obj$cell_type
