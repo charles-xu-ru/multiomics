@@ -57,6 +57,19 @@ seurat_obj <- RunUMAP(seurat_obj, dims = 1:36,  n.neighbors = 25, min.dist = 0.2
 
 DimPlot(seurat_obj, group.by = "seurat_clusters", label = TRUE, label.size = 8, pt.size = 0.5) + NoLegend()
 
+Idents(seurat_obj) <- "SCT_snn_res.0.5"
+levels(seurat_obj)   
+# Subcluster only cluster "13" at high resolution
+seurat_obj <- FindSubCluster(
+  seurat_obj,
+  cluster = "13",
+  graph.name = "SCT_snn",
+  subcluster.name = "sub_clusters",
+  resolution = 0.3, algorithm = 4
+)
+
+DimPlot(seurat_obj, group.by = "sub_clusters", label = TRUE)
+
 DimPlot(seurat_obj, group.by = "cell_type", label = TRUE, label.size = 3, pt.size = 0.5)+ NoLegend()
 
 
